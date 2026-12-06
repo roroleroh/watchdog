@@ -126,8 +126,15 @@ func (e *Engine) ProcessResult(ctx context.Context, r ResultWithTarget) error {
 		t.Info = json.RawMessage(infoJSON)
 	}
 
-	// Store last_result
-	lastResult, _ := json.Marshal(r.Result)
+	// Store last_result in a stable, API-friendly shape (snake_case, latency in ms).
+	lastResult, _ := json.Marshal(lastResultView{
+		Status:    statusName(newStatus),
+		LatencyMs: float64(r.Result.Latency) / float64(time.Millisecond),
+		Error:     r.Result.Error,
+		Metrics:   r.Result.Metrics,
+		Info:      r.Result.Info,
+		CheckedAt: now,
+	})
 	t.LastResult = json.RawMessage(lastResult)
 	t.LastCheckAt = &now
 
@@ -1151,3 +1158,25 @@ func safeTime(t *time.Time) *time.Time {
 }
 
 func boolPtr(b bool) *bool { return &b }
+
+// lastResultView is the JSON shape stored in targets.last_result and served by the API.
+type lastResultView struct {
+	Status    string             `json:"status"`
+	LatencyMs float64            `json:"latency_ms"`
+	Error     string             `json:"error,omitempty"`
+	Metrics   map[string]float64 `json:"metrics,omitempty"`
+	Info      map[string]any     `json:"info,omitempty"`
+	CheckedAt time.Time          `json:"checked_at"`
+}
+
+func statusName(s store.Status) string {
+	switch s {
+	case store.StatusUp:
+		return "up"
+	case store.StatusDown:
+		return "down"
+	case store.StatusDegraded:
+		return "degraded"
+	}
+	return "unknown"
+}
