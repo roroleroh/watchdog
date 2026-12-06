@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -25,8 +26,13 @@ type DB struct {
 	db      *sql.DB
 	writeCh chan writeOp
 	wg      sync.WaitGroup
+	closeMu sync.RWMutex
+	closed  bool
 	log     *slog.Logger
 }
+
+// ErrClosed is returned by Write after Close has been called.
+var ErrClosed = errors.New("store: closed")
 
 type writeOp struct {
 	fn   func(*sql.Tx) error
@@ -69,7 +75,14 @@ func Open(ctx context.Context, path string, log *slog.Logger) (*DB, error) {
 
 // Close flushes pending writes and closes the database.
 func (s *DB) Close() error {
+	s.closeMu.Lock()
+	if s.closed {
+		s.closeMu.Unlock()
+		return nil
+	}
+	s.closed = true
 	close(s.writeCh)
+	s.closeMu.Unlock()
 	s.wg.Wait()
 	return s.db.Close()
 }
@@ -80,11 +93,19 @@ func (s *DB) DB() *sql.DB { return s.db }
 // Write submits a transactional write to the single-writer goroutine.
 func (s *DB) Write(ctx context.Context, fn func(*sql.Tx) error) error {
 	resp := make(chan error, 1)
+	// Hold the read lock while sending so Close can't close writeCh underneath us.
+	s.closeMu.RLock()
+	if s.closed {
+		s.closeMu.RUnlock()
+		return ErrClosed
+	}
 	select {
 	case s.writeCh <- writeOp{fn: fn, resp: resp}:
 	case <-ctx.Done():
+		s.closeMu.RUnlock()
 		return ctx.Err()
 	}
+	s.closeMu.RUnlock()
 	select {
 	case err := <-resp:
 		return err
