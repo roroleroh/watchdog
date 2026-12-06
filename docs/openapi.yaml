@@ -1,0 +1,409 @@
+openapi: "3.0.3"
+info:
+  title: Watchdog API
+  version: "1.0"
+  description: >
+    Watchdog monitoring service API. All endpoints under /api/v1 require a
+    Bearer API key (scope: admin, read, or ingest).
+
+servers:
+  - url: https://watchdog-api.ares-studio.net
+    description: Production
+
+security:
+  - BearerAuth: []
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string }
+            message: { type: string }
+
+    Owner:
+      type: object
+      properties:
+        id: { type: integer }
+        slug: { type: string }
+        name: { type: string }
+        kind: { type: string, enum: [internal, customer] }
+        meta: { type: object }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    Target:
+      type: object
+      properties:
+        id: { type: integer }
+        slug: { type: string }
+        name: { type: string }
+        owner_id: { type: integer }
+        type: { type: string }
+        parent_id: { type: integer, nullable: true }
+        tags: { type: array, items: { type: string } }
+        interval_s: { type: integer }
+        timeout_s: { type: integer }
+        fail_threshold: { type: integer }
+        recover_threshold: { type: integer }
+        enabled: { type: boolean }
+        config: { type: object }
+        state: { type: string, enum: [unknown, up, degraded, down, paused] }
+        state_since: { type: string, format: date-time, nullable: true }
+        last_check_at: { type: string, format: date-time, nullable: true }
+        last_result: { type: object, nullable: true }
+        info: { type: object }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    Incident:
+      type: object
+      properties:
+        id: { type: integer }
+        target_id: { type: integer }
+        rule_id: { type: integer, nullable: true }
+        kind: { type: string, enum: [down, threshold, heartbeat_missed, cert] }
+        severity: { type: string, enum: [warning, critical] }
+        opened_at: { type: string, format: date-time }
+        closed_at: { type: string, format: date-time, nullable: true }
+        ack_at: { type: string, format: date-time, nullable: true }
+        ack_by: { type: string, nullable: true }
+        message: { type: string }
+        notified: { type: boolean }
+        suppressed_by_target_id: { type: integer, nullable: true }
+
+    Rule:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        selector: { type: object }
+        metric: { type: string, nullable: true }
+        op: { type: string, nullable: true }
+        value: { type: number, nullable: true }
+        for: { type: string, nullable: true }
+        samples: { type: integer, nullable: true }
+        severity: { type: string, enum: [warning, critical] }
+        notify: { type: boolean, nullable: true }
+        enabled: { type: boolean }
+
+    Maintenance:
+      type: object
+      properties:
+        id: { type: integer }
+        selector: { type: object }
+        starts_at: { type: string, format: date-time }
+        ends_at: { type: string, format: date-time }
+        reason: { type: string, nullable: true }
+
+    APIKey:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        scope: { type: string, enum: [admin, read, ingest] }
+        target_id: { type: integer, nullable: true }
+        created_at: { type: string, format: date-time }
+
+paths:
+  /health:
+    get:
+      summary: Health check
+      security: []
+      responses:
+        "200":
+          description: OK
+
+  /api/v1/check-types:
+    get:
+      summary: List check type schemas
+      responses:
+        "200":
+          description: Map of type to JSON schema
+
+  /api/v1/owners:
+    get:
+      summary: List owners
+      responses:
+        "200":
+          description: List of owners
+    post:
+      summary: Create owner
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Owner" }
+      responses:
+        "201":
+          description: Created
+
+  /api/v1/owners/{id}:
+    get:
+      summary: Get owner
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Owner
+    patch:
+      summary: Update owner (JSON merge patch)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Updated owner
+    delete:
+      summary: Delete owner
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "204":
+          description: Deleted
+
+  /api/v1/targets:
+    get:
+      summary: List targets
+      parameters:
+        - { name: owner, in: query, schema: { type: string } }
+        - { name: tag, in: query, schema: { type: string } }
+        - { name: type, in: query, schema: { type: string } }
+        - { name: state, in: query, schema: { type: string } }
+        - { name: q, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer } }
+        - { name: cursor, in: query, schema: { type: integer } }
+      responses:
+        "200":
+          description: List of targets
+    post:
+      summary: Create target
+      responses:
+        "201":
+          description: Created
+
+  /api/v1/targets/{id}:
+    get:
+      summary: Get target
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Target
+    patch:
+      summary: Update target
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Updated
+    delete:
+      summary: Delete target
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "204":
+          description: Deleted
+
+  /api/v1/targets/{id}/check-now:
+    post:
+      summary: Trigger immediate check
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "202":
+          description: Accepted
+
+  /api/v1/targets/{id}/pause:
+    post:
+      summary: Pause target
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Paused
+
+  /api/v1/targets/{id}/resume:
+    post:
+      summary: Resume target
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Resumed
+
+  /api/v1/targets/{id}/samples:
+    get:
+      summary: Get raw samples
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+      responses:
+        "200":
+          description: Samples
+
+  /api/v1/targets/{id}/metrics:
+    get:
+      summary: Get metrics (raw or rollup)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: names, in: query, schema: { type: string } }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: step, in: query, schema: { type: string, enum: [auto, raw, 5m, 1h] } }
+      responses:
+        "200":
+          description: Metrics
+
+  /api/v1/targets/{id}/uptime:
+    get:
+      summary: Get uptime percentages
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: windows, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Uptime results
+
+  /api/v1/summary:
+    get:
+      summary: Dashboard summary
+      responses:
+        "200":
+          description: Summary
+
+  /api/v1/tree:
+    get:
+      summary: Owner/target hierarchy
+      responses:
+        "200":
+          description: Tree
+
+  /api/v1/rules:
+    get:
+      summary: List rules
+      responses:
+        "200":
+          description: Rules
+    post:
+      summary: Create rule
+      responses:
+        "201":
+          description: Created
+
+  /api/v1/incidents:
+    get:
+      summary: List incidents
+      parameters:
+        - { name: open, in: query, schema: { type: boolean } }
+        - { name: target, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Incidents
+
+  /api/v1/incidents/{id}/ack:
+    post:
+      summary: Acknowledge incident
+      security: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+        - { name: token, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Acked
+
+  /api/v1/maintenance:
+    get:
+      summary: List maintenance windows
+      responses:
+        "200":
+          description: Maintenance windows
+    post:
+      summary: Create maintenance window
+      responses:
+        "201":
+          description: Created
+
+  /api/v1/api-keys:
+    get:
+      summary: List API keys (admin)
+      responses:
+        "200":
+          description: Keys
+    post:
+      summary: Create API key (admin)
+      responses:
+        "201":
+          description: Created (key shown once)
+
+  /api/v1/events/stream:
+    get:
+      summary: SSE event stream
+      parameters:
+        - { name: samples, in: query, schema: { type: integer, enum: [0, 1] } }
+      responses:
+        "200":
+          description: SSE stream
+          content:
+            text/event-stream:
+              schema:
+                type: string
+
+  /api/v1/ingest/{slug}:
+    post:
+      summary: Ingest heartbeat/metrics
+      security:
+        - BearerAuth: []
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status: { type: string }
+                metrics: { type: object }
+                info: { type: object }
+                components: { type: object }
+      responses:
+        "200":
+          description: OK
+    get:
+      summary: Simple ping
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+        - { name: token, in: query, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+
+  /api/v1/export:
+    get:
+      summary: Export all configuration
+      responses:
+        "200":
+          description: Export data
+
+  /api/v1/import:
+    post:
+      summary: Import configuration
+      responses:
+        "200":
+          description: Import results

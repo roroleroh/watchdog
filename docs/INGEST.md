@@ -1,0 +1,230 @@
+# Watchdog Ingest Guide
+
+This guide is for the APK team and any device (tablet, printer, etc.) that
+needs to report its own status to Watchdog.
+
+## Overview
+
+Devices POST to `/api/v1/ingest/{slug}` with an `ingest`-scoped API key.
+The slug is the target's unique identifier in Watchdog.
+
+## Setup
+
+1. Create a heartbeat target in Watchdog (ask the ops team or use the API):
+   ```
+   POST /api/v1/targets
+   {
+     "slug": "tablet-lyon-1",
+     "name": "Tablet Lyon 1",
+     "owner_id": 2,
+     "type": "heartbeat",
+     "config": { "expected_interval_s": 60, "grace_s": 30 },
+     "tags": ["critical", "site:lyon"]
+   }
+   ```
+
+2. Create an ingest API key bound to that target:
+   ```
+   POST /api/v1/api-keys
+   {
+     "name": "tablet-lyon-1",
+     "scope": "ingest",
+     "target_id": <target_id>
+   }
+   ```
+   The raw key is returned once — save it securely.
+
+## Minimal ping (curl)
+
+```bash
+# Simple GET ping (for dumb devices)
+curl "https://watchdog-api.ares-studio.net/api/v1/ingest/tablet-lyon-1?token=YOUR_KEY"
+
+# Full POST with metrics
+curl -X POST "https://watchdog-api.ares-studio.net/api/v1/ingest/tablet-lyon-1" \
+  -H "Authorization: Bearer YOUR_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "status": "up",
+    "metrics": { "battery": 81, "wifi_rssi": -61 },
+    "info": { "app_version": "2.3.1" }
+  }'
+```
+
+## Reporting printer status
+
+A tablet can report printer state via the `components` field.
+Unknown component slugs are auto-created as `heartbeat_component` targets.
+
+```bash
+curl -X POST "https://watchdog-api.ares-studio.net/api/v1/ingest/tablet-lyon-1" \
+  -H "Authorization: Bearer YOUR_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "status": "up",
+    "metrics": { "battery": 75, "wifi_rssi": -55 },
+    "info": { "app_version": "2.4.0" },
+    "components": {
+      "printer-kitchen": {
+        "status": "down",
+        "metrics": { "paper": 0 },
+        "info": { "error": "paper_out" }
+      },
+      "printer-cashier": {
+        "status": "up",
+        "metrics": { "paper": 100 }
+      }
+    }
+  }'
+```
+
+## Body schema
+
+All fields are optional. Missing fields are ignored.
+
+```json
+{
+  "status": "up | down | degraded",
+  "metrics": { "<name>": <float>, ... },
+  "info": { "<key>": <any>, ... },
+  "components": {
+    "<component-slug>": {
+      "status": "up | down | degraded",
+      "metrics": { "<name>": <float>, ... },
+      "info": { "<key>": <any>, ... }
+    }
+  }
+}
+```
+
+Body size limit: 64 KB.
+Rate limit: 1 request per 2 seconds per key.
+
+## Kotlin (OkHttp + WorkManager) example
+
+Add to `build.gradle`:
+```kotlin
+implementation("com.squareup.okhttp3:okhttp:4.12.0")
+implementation("androidx.work:work-runtime-ktx:2.9.1")
+```
+
+### HeartbeatWorker.kt
+
+```kotlin
+package net.ares_studio.watchdog
+
+import android.content.Context
+import androidx.work.*
+import okhttp3.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+class HeartbeatWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
+
+    companion object {
+        private const val API_BASE = "https://watchdog-api.ares-studio.net/api/v1/ingest"
+        private const val DEVICE_SLUG = "tablet-lyon-1"       // set per device
+        private const val INGEST_TOKEN = BuildConfig.WATCHDOG_TOKEN  // from BuildConfig
+
+        /** Schedule a periodic heartbeat every 60 seconds. */
+        fun schedule(context: Context) {
+            val request = PeriodicWorkRequestBuilder<HeartbeatWorker>(60, TimeUnit.SECONDS)
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.CONNECTED)
+                        .build()
+                )
+                .build()
+            WorkManager.getInstance(context)
+                .enqueueUniquePeriodicWork(
+                    "watchdog-heartbeat",
+                    ExistingPeriodicWorkPolicy.KEEP,
+                    request
+                )
+        }
+    }
+
+    override fun doWork(): Result {
+        val battery = getBatteryPct()
+        val rssi = getWifiRssi()
+        val printerStatus = getPrinterStatus()
+
+        val body = JSONObject().apply {
+            put("status", "up")
+            put("metrics", JSONObject().apply {
+                battery?.let { put("battery", it) }
+                rssi?.let { put("wifi_rssi", it) }
+            })
+            put("info", JSONObject().apply {
+                put("app_version", BuildConfig.VERSION_NAME)
+            })
+            put("components", JSONObject().apply {
+                put("printer-kitchen", JSONObject().apply {
+                    put("status", if (printerStatus.paperOk) "up" else "down")
+                    put("metrics", JSONObject().apply { put("paper", if (printerStatus.paperOk) 100 else 0) })
+                    put("info", JSONObject().apply { put("error", printerStatus.errorMsg ?: "") })
+                })
+            })
+        }
+
+        return try {
+            val client = OkHttpClient.Builder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(10, TimeUnit.SECONDS)
+                .build()
+
+            val request = Request.Builder()
+                .url("$API_BASE/$DEVICE_SLUG")
+                .addHeader("Authorization", "Bearer $INGEST_TOKEN")
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+
+            val response = client.newCall(request).execute()
+            if (response.isSuccessful) Result.success() else Result.retry()
+        } catch (e: Exception) {
+            Result.retry()
+        }
+    }
+
+    private fun getBatteryPct(): Double? {
+        // Implement using BatteryManager
+        return null
+    }
+
+    private fun getWifiRssi(): Double? {
+        // Implement using WifiManager
+        return null
+    }
+
+    data class PrinterStatus(val paperOk: Boolean, val errorMsg: String?)
+    private fun getPrinterStatus(): PrinterStatus = PrinterStatus(true, null)
+}
+```
+
+### Application startup (in Application.onCreate or MainActivity.onCreate):
+
+```kotlin
+HeartbeatWorker.schedule(applicationContext)
+```
+
+### BuildConfig token (add to local.properties or CI secrets):
+
+```
+WATCHDOG_TOKEN=your-ingest-key-here
+```
+
+Then in `build.gradle`:
+```kotlin
+buildConfigField("String", "WATCHDOG_TOKEN", "\"${project.findProperty('WATCHDOG_TOKEN') ?: ''}\"")
+```
+
+## Missed heartbeat behaviour
+
+If Watchdog does not receive a report within `expected_interval_s + grace_s`:
+- The heartbeat target transitions to `down`
+- A `heartbeat_missed` incident is opened
+- If the target has the `critical` tag, a notification is sent via ntfy
+- Component targets become `unknown` (not `down`) and their alerts are suppressed
+  until the parent heartbeat is restored
