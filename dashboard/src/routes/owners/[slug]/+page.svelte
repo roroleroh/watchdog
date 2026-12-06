@@ -1,7 +1,16 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import type { PageData } from './$types.js';
-	import { timeAgo, fmtLatency, getLatencyMs } from '$lib/utils/format.js';
+	import Sparkline from '$lib/components/Sparkline.svelte';
+	import {
+		timeAgo,
+		fmtLatency,
+		getLatencyMs,
+		certDaysLeft,
+		certClass,
+		fmtUptime,
+		uptimeClass
+	} from '$lib/utils/format.js';
 
 	export let data: PageData;
 
@@ -15,20 +24,6 @@
 		};
 		return map[s] ?? s;
 	}
-
-	function certDaysLeft(t: {
-		last_result?: { info?: Record<string, unknown> };
-		info?: Record<string, unknown>;
-	}): number | null {
-		const v = t.last_result?.info?.tls_days_left ?? t.info?.tls_days_left;
-		return typeof v === 'number' ? v : null;
-	}
-
-	function certClass(days: number): string {
-		if (days < 3) return 'cert-crit';
-		if (days < 14) return 'cert-warn';
-		return '';
-	}
 </script>
 
 <svelte:head>
@@ -41,6 +36,14 @@
 	</div>
 	<h1>{data.owner.name}</h1>
 	<span class="text-muted text-sm">{data.owner.kind}</span>
+	{#if data.uptime.d30 !== null}
+		<span class="text-muted text-sm">
+			· Uptime 24h <span class="num {uptimeClass(data.uptime.h24)}"
+				>{fmtUptime(data.uptime.h24)}</span
+			>
+			· 30d <span class="num {uptimeClass(data.uptime.d30)}">{fmtUptime(data.uptime.d30)}</span>
+		</span>
+	{/if}
 </div>
 
 <!-- State counts -->
@@ -62,7 +65,10 @@
 			<th>Name</th>
 			<th>Type</th>
 			<th>Tags</th>
+			<th>Latency 24h</th>
 			<th class="num">Latency</th>
+			<th class="num">24h</th>
+			<th class="num">30d</th>
 			<th class="num">Cert</th>
 			<th>Checked</th>
 		</tr>
@@ -95,10 +101,17 @@
 						{/if}
 					</div>
 				</td>
+				<td><Sparkline values={entry.stats?.latency_24h ?? []} /></td>
 				<td class="num text-sm">
 					{#if getLatencyMs(entry.target.last_result) > 0}
 						{fmtLatency(getLatencyMs(entry.target.last_result))}
 					{:else}—{/if}
+				</td>
+				<td class="num text-sm {uptimeClass(entry.stats?.uptime_24h)}">
+					{fmtUptime(entry.stats?.uptime_24h)}
+				</td>
+				<td class="num text-sm {uptimeClass(entry.stats?.uptime_30d)}">
+					{fmtUptime(entry.stats?.uptime_30d)}
 				</td>
 				<td class="num text-sm">
 					{#if certDaysLeft(entry.target) != null}
@@ -127,12 +140,25 @@
 					</td>
 					<td class="text-muted text-sm">{child.target.type}</td>
 					<td></td>
+					<td><Sparkline values={child.stats?.latency_24h ?? []} /></td>
 					<td class="num text-sm">
 						{#if getLatencyMs(child.target.last_result) > 0}
 							{fmtLatency(getLatencyMs(child.target.last_result))}
 						{:else}—{/if}
 					</td>
-					<td class="num text-sm">—</td>
+					<td class="num text-sm {uptimeClass(child.stats?.uptime_24h)}">
+						{fmtUptime(child.stats?.uptime_24h)}
+					</td>
+					<td class="num text-sm {uptimeClass(child.stats?.uptime_30d)}">
+						{fmtUptime(child.stats?.uptime_30d)}
+					</td>
+					<td class="num text-sm">
+						{#if certDaysLeft(child.target) != null}
+							<span class={certClass(certDaysLeft(child.target)!)}
+								>{certDaysLeft(child.target)}d</span
+							>
+						{:else}—{/if}
+					</td>
 					<td class="text-sm text-muted">{timeAgo(child.target.last_check_at)}</td>
 				</tr>
 			{/each}

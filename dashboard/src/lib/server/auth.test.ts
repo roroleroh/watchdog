@@ -34,3 +34,26 @@ describe('session signing', () => {
 		expect(parseSession(cookie, 'secret-b')).toBeNull();
 	});
 });
+
+describe('request helpers', async () => {
+	const { safeNext, clientIp, hashPassword, verifyPassword } = await import('./auth.js');
+	it('safeNext rejects off-site redirects', () => {
+		expect(safeNext('/t/foo?x=1')).toBe('/t/foo?x=1');
+		expect(safeNext('//evil.example')).toBe('/');
+		expect(safeNext('/\\evil.example')).toBe('/');
+		expect(safeNext('https://evil.example')).toBe('/');
+		expect(safeNext(null)).toBe('/');
+	});
+	it('clientIp takes the proxy-appended (last) X-Forwarded-For entry', () => {
+		expect(clientIp('1.1.1.1, 203.0.113.9', '10.0.0.1')).toBe('203.0.113.9');
+		expect(clientIp(null, '10.0.0.1')).toBe('10.0.0.1');
+	});
+	it('verifies production-strength hashes (N=32768 exceeds default maxmem)', async () => {
+		const prev = process.env.SCRYPT_N;
+		process.env.SCRYPT_N = '32768';
+		const h = await hashPassword('pw');
+		process.env.SCRYPT_N = prev;
+		expect(await verifyPassword('pw', h)).toBe(true);
+		expect(await verifyPassword('nope', h)).toBe(false);
+	});
+});

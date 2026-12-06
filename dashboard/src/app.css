@@ -1139,3 +1139,11 @@ a:focus-visible {
 		padding: var(--sp-4);
 	}
 }
+
+/* Uptime cells: colour only when below target */
+.uptime-warn {
+	color: var(--state-degraded);
+}
+.uptime-bad {
+	color: var(--state-down);
+}

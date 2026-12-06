@@ -9,7 +9,7 @@ import type {
 	Summary,
 	MetricRow,
 	UptimeWindow,
-	Sample
+	DailyUptime
 } from '../types.js';
 
 const API_URL = process.env.WATCHDOG_API_URL ?? 'http://localhost:8080/api/v1';
@@ -38,7 +38,13 @@ export async function getSummary(): Promise<Summary> {
 }
 
 export async function getTree(): Promise<{ data: TreeOwnerGroup[] }> {
-	return apiFetch<{ data: TreeOwnerGroup[] }>('/tree');
+	const res = await apiFetch<{ data: TreeOwnerGroup[] | null }>('/tree?stats=1');
+	// Older API versions omit empty arrays; normalise so the UI can always iterate.
+	const data = (res.data ?? []).map((g) => ({
+		...g,
+		targets: (g.targets ?? []).map((e) => ({ ...e, children: e.children ?? [] }))
+	}));
+	return { data };
 }
 
 export async function getTargets(params?: Record<string, string>): Promise<{ data: Target[] }> {
@@ -75,16 +81,13 @@ export async function getMetrics(
 	return apiFetch<{ data: MetricRow[] }>(`/targets/${targetId}/metrics${qs}`);
 }
 
-export async function getUptime(targetId: number): Promise<{ data: UptimeWindow[] }> {
-	return apiFetch<{ data: UptimeWindow[] }>(`/targets/${targetId}/uptime?windows=24h,7d,30d,90d`);
-}
-
-export async function getSamples(
-	targetId: number,
-	params?: Record<string, string>
-): Promise<{ data: Sample[] }> {
-	const qs = params ? '?' + new URLSearchParams(params).toString() : '';
-	return apiFetch<{ data: Sample[] }>(`/targets/${targetId}/samples${qs}`);
+export async function getUptime(
+	targetId: number
+): Promise<{ data: UptimeWindow[]; daily: DailyUptime[] }> {
+	const res = await apiFetch<{ data: UptimeWindow[]; daily?: DailyUptime[] }>(
+		`/targets/${targetId}/uptime?windows=24h,7d,30d,90d&daily=90`
+	);
+	return { data: res.data ?? [], daily: res.daily ?? [] };
 }
 
 /** Build a URL for the SSE stream (to be proxied) */

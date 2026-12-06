@@ -1,6 +1,7 @@
 <script lang="ts">
 	import '../app.css';
 	import { page } from '$app/stores';
+	import { invalidateAll } from '$app/navigation';
 
 	export let data: { authed: boolean; userId?: string };
 
@@ -32,14 +33,23 @@
 			eventSource?.close();
 			setTimeout(connectSSE, 10_000);
 		};
-		eventSource.onmessage = () => {
-			// state_change etc — invalidate data
-		};
+		// The watchdog sends named events, which onmessage never sees.
+		for (const kind of ['state_change', 'incident_open', 'incident_close']) {
+			eventSource.addEventListener(kind, scheduleRefresh);
+		}
+	}
+
+	// Coalesce bursts of events (e.g. a host going down takes its children with it).
+	let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+	function scheduleRefresh() {
+		if (refreshTimer) return;
+		refreshTimer = setTimeout(() => {
+			refreshTimer = null;
+			if (document.visibilityState === 'visible') invalidateAll();
+		}, 1000);
 	}
 
 	// Svelte action: initializes theme from localStorage and starts the SSE connection.
-	// Using an action avoids relying on onMount, which resolves to a no-op in
-	// the SvelteKit Svelte 5 production bundle (svelte/src/index-server.js).
 	function initApp(el: HTMLElement) {
 		// Theme: read localStorage preference; fall back to prefers-color-scheme
 		const stored = localStorage.getItem('wd-theme') as 'dark' | 'light' | null;
@@ -53,8 +63,9 @@
 		// SSE
 		if (!data.authed) return;
 		connectSSE();
+		// Fallback refresh: latencies/last-checked change without SSE events.
 		const fallback = setInterval(() => {
-			// 60s refresh-fallback tick
+			if (document.visibilityState === 'visible') invalidateAll();
 		}, 60_000);
 
 		return {

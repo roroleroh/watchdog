@@ -6,7 +6,10 @@ import {
 	checkRateLimit,
 	clearRateLimit,
 	SESSION_COOKIE,
-	parseSession
+	parseSession,
+	sessionSecret,
+	safeNext,
+	clientIp
 } from '$lib/server/auth.js';
 
 const SESSION_MAX_AGE = 30 * 24 * 60 * 60;
@@ -21,25 +24,22 @@ export const load: PageServerLoad = async ({ cookies, url }) => {
 	// Already logged in?
 	const sessionValue = cookies.get(SESSION_COOKIE);
 	if (sessionValue) {
-		const secret = process.env.SESSION_SECRET ?? 'dev-secret-not-for-production';
+		const secret = sessionSecret();
 		if (parseSession(sessionValue, secret)) {
-			const next = url.searchParams.get('next') ?? '/';
-			throw redirect(302, next.startsWith('/') ? next : '/');
+			throw redirect(302, safeNext(url.searchParams.get('next')));
 		}
 	}
 
-	return { next: url.searchParams.get('next') ?? '/' };
+	return { next: safeNext(url.searchParams.get('next')) };
 };
 
 export const actions: Actions = {
 	default: async ({ request, cookies, url, getClientAddress }) => {
 		const formData = await request.formData();
 		const password = formData.get('password')?.toString() ?? '';
-		const next = formData.get('next')?.toString() ?? '/';
+		const next = safeNext(formData.get('next')?.toString());
 
-		// Get real IP (trust X-Forwarded-For from Traefik only)
-		const forwarded = request.headers.get('x-forwarded-for');
-		const ip = forwarded ? forwarded.split(',')[0].trim() : getClientAddress();
+		const ip = clientIp(request.headers.get('x-forwarded-for'), getClientAddress());
 
 		if (!checkRateLimit(ip)) {
 			return fail(429, { error: 'Too many login attempts. Try again in 15 minutes.' });
@@ -57,7 +57,7 @@ export const actions: Actions = {
 
 		clearRateLimit(ip);
 
-		const secret = process.env.SESSION_SECRET ?? 'dev-secret-not-for-production';
+		const secret = sessionSecret();
 		const signed = signSession('admin', secret);
 
 		cookies.set(SESSION_COOKIE, signed, {
@@ -68,6 +68,6 @@ export const actions: Actions = {
 			sameSite: 'lax'
 		});
 
-		throw redirect(302, next.startsWith('/') ? next : '/');
+		throw redirect(302, next);
 	}
 };

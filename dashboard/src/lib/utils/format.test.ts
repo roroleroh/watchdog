@@ -128,3 +128,31 @@ describe('getStatus', () => {
 		expect(getStatus({})).toBe('unknown');
 	});
 });
+
+describe('overview cell helpers', async () => {
+	const f = await import('./format.js');
+	it('reads cert days from metrics first', () => {
+		expect(f.certDaysLeft({ last_result: { metrics: { cert_days_left: 56.4 } } })).toBe(56);
+		expect(f.certDaysLeft({ info: { tls_days_left: 9 } })).toBe(9);
+		expect(f.certDaysLeft({})).toBeNull();
+	});
+	it('formats and colours uptime', () => {
+		expect(f.fmtUptime(null)).toBe('—');
+		expect(f.fmtUptime(100)).toBe('100%');
+		expect(f.fmtUptime(99.4567)).toBe('99.46%');
+		expect(f.uptimeClass(99.95)).toBe('');
+		expect(f.uptimeClass(99.5)).toBe('uptime-warn');
+		expect(f.uptimeClass(98)).toBe('uptime-bad');
+	});
+	it('pivots raw and rollup metric rows', () => {
+		const m = f.pivotMetrics([
+			{ name: 'latency_ms', bucket_ts: '2026-01-01T00:05:00Z', avg: 20 },
+			{ name: 'latency_ms', ts: '2026-01-01T00:00:00Z', value: 10 }
+		]);
+		expect(m.get('latency_ms')!.map((p) => p.value)).toEqual([10, 20]);
+	});
+	it('keeps API window labels', () => {
+		expect(f.uptimeWindowLabel('30d')).toBe('30d');
+		expect(f.uptimeWindowLabel('168h0m0s')).toBe('7d');
+	});
+});

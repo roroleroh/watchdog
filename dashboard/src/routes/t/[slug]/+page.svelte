@@ -35,17 +35,20 @@
 		goto(`/t/${target.slug}?range=${r}`);
 	}
 
-	// Uptime bar colors by sample status
-	function sampleColor(status: string): string {
-		if (status === 'up') return 'up';
-		if (status === 'down') return 'down';
-		if (status === 'degraded') return 'degraded';
-		return 'unknown';
+	// Daily bar colour: ≥99.9% fine, ≥99% amber, below red; no checks that day = muted.
+	function dayColor(pct: number | null): string {
+		if (pct === null) return 'unknown';
+		if (pct >= 99.9) return 'up';
+		if (pct >= 99) return 'degraded';
+		return 'down';
+	}
+
+	function fmtDayPct(pct: number): string {
+		return pct >= 99.995 ? '100%' : `${pct.toFixed(2)}%`;
 	}
 
 	// uPlot is typed loosely to avoid bundling its full type definitions.
-	// onMount is a no-op in the SvelteKit Svelte 5 production bundle (resolved from
-	// svelte/src/index-server.js), so charts are initialized via a Svelte action instead.
+	// Charts are created in a Svelte action so each one mounts/destroys with its element.
 	type UPlotCtor = new (
 		opts: Record<string, unknown>,
 		data: unknown[],
@@ -71,8 +74,6 @@
 	}
 
 	// Svelte action: initializes a uPlot chart inside `el` for metric `name`.
-	// Called by the compiler when the element is mounted — works in both dev and
-	// production builds regardless of how the svelte package is resolved.
 	function initChart(el: HTMLElement, name: string) {
 		let ro: ResizeObserver | null = null;
 
@@ -208,19 +209,22 @@
 
 <div style="padding: var(--sp-6);">
 	<!-- 90-day uptime strip -->
-	{#if data.samples?.length}
+	{#if data.daily?.length}
 		<section style="margin-bottom: var(--sp-6);">
 			<div class="section-header">
 				<span class="section-title">90-day history</span>
 			</div>
-			<div class="uptime-strip" role="img" aria-label="90-day uptime strip">
-				{#each data.samples as s}
+			<div class="uptime-strip" role="img" aria-label="Daily uptime, last 90 days">
+				{#each data.daily as d (d.day)}
 					<div
-						class="uptime-strip-bar {sampleColor(s.status)}"
-						title="{new Date(s.ts).toLocaleDateString('en-GB', {
+						class="uptime-strip-bar {dayColor(d.uptime_pct)}"
+						title="{new Date(d.day + 'T00:00:00Z').toLocaleDateString('en-GB', {
 							month: 'short',
-							day: 'numeric'
-						})}: {s.status}{s.latency_ms ? ' · ' + fmtLatency(s.latency_ms) : ''}"
+							day: 'numeric',
+							timeZone: 'UTC'
+						})}: {d.uptime_pct === null
+							? 'no data'
+							: `${fmtDayPct(d.uptime_pct)} · ${d.total.toLocaleString('en-GB')} checks`}"
 					></div>
 				{/each}
 			</div>

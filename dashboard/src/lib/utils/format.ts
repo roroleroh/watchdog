@@ -58,6 +58,7 @@ export function parseGoDuration(d: string): number {
 
 /** Map a Go duration string to a friendly label */
 export function uptimeWindowLabel(window: string): string {
+	if (/^\d+[hd]$/.test(window)) return window;
 	const secs = parseGoDuration(window);
 	const hours = secs / 3600;
 	if (hours <= 24) return '24h';
@@ -107,13 +108,23 @@ export function durationBetween(start: string, end: string): string {
 }
 
 /** Pivot flat metric rows into per-metric series */
-export function pivotMetrics(
-	rows: { ts: string; name: string; value: number }[]
-): Map<string, { ts: number; value: number }[]> {
+/** A metric point as returned by the API: raw ({ts, value}) or rolled up ({bucket_ts, avg, ...}). */
+export type MetricPoint = {
+	name: string;
+	ts?: string;
+	value?: number;
+	bucket_ts?: string;
+	avg?: number;
+};
+
+export function pivotMetrics(rows: MetricPoint[]): Map<string, { ts: number; value: number }[]> {
 	const map = new Map<string, { ts: number; value: number }[]>();
 	for (const row of rows) {
+		const when = row.ts ?? row.bucket_ts;
+		const value = row.value ?? row.avg;
+		if (!when || value === undefined || value === null) continue;
 		if (!map.has(row.name)) map.set(row.name, []);
-		map.get(row.name)!.push({ ts: new Date(row.ts).getTime() / 1000, value: row.value });
+		map.get(row.name)!.push({ ts: new Date(when).getTime() / 1000, value });
 	}
 	// sort each series by ts
 	for (const series of map.values()) {
@@ -163,4 +174,36 @@ export function uptimeColor(pct: number): 'up' | 'degraded' | 'down' | 'unknown'
 	if (pct >= 90) return 'degraded';
 	if (pct > 0) return 'down';
 	return 'unknown';
+}
+
+/** Days until the TLS cert expires, from whichever field the check reported. */
+export function certDaysLeft(t: {
+	last_result?: { metrics?: Record<string, unknown>; info?: Record<string, unknown> } | null;
+	info?: Record<string, unknown>;
+}): number | null {
+	const v =
+		t.last_result?.metrics?.cert_days_left ??
+		t.last_result?.info?.tls_days_left ??
+		t.info?.tls_days_left;
+	return typeof v === 'number' ? Math.floor(v) : null;
+}
+
+export function certClass(days: number): string {
+	if (days < 3) return 'cert-crit';
+	if (days < 14) return 'cert-warn';
+	return '';
+}
+
+export function fmtUptime(pct: number | null | undefined): string {
+	if (pct === null || pct === undefined) return '—';
+	if (pct >= 99.995) return '100%';
+	return `${pct.toFixed(2)}%`;
+}
+
+/** Colour only when uptime is actually bad: amber below 99.9%, red below 99%. */
+export function uptimeClass(pct: number | null | undefined): string {
+	if (pct === null || pct === undefined) return 'text-muted';
+	if (pct < 99) return 'uptime-bad';
+	if (pct < 99.9) return 'uptime-warn';
+	return '';
 }

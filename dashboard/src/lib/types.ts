@@ -52,12 +52,22 @@ export interface Target {
 	updated_at: string;
 }
 
+/** Per-target overview stats (GET /tree?stats=1). */
+export interface TargetStats {
+	uptime_24h: number | null;
+	uptime_30d: number | null;
+	/** 24 hourly average latencies in ms, oldest first; null = no successful checks. */
+	latency_24h: (number | null)[];
+}
+
 export interface TreeChild {
 	target: Target;
+	stats?: TargetStats;
 }
 
 export interface TreeEntry {
 	target: Target;
+	stats?: TargetStats;
 	children: TreeChild[];
 }
 
@@ -81,10 +91,16 @@ export interface Incident {
 	suppressed_by?: string;
 }
 
+/** Raw rows carry ts/value; 5m/1h rollup rows carry bucket_ts/min/max/avg/count. */
 export interface MetricRow {
-	ts: string;
 	name: string;
-	value: number;
+	ts?: string;
+	value?: number;
+	bucket_ts?: string;
+	min?: number;
+	max?: number;
+	avg?: number;
+	count?: number;
 }
 
 export interface MetricSeries {
@@ -115,6 +131,14 @@ export interface Summary {
 		string,
 		{ total: number; up: number; down: number; degraded: number; unknown: number }
 	>;
+}
+
+/** One UTC day of uptime (GET /targets/{id}/uptime?daily=N). uptime_pct is null with no checks. */
+export interface DailyUptime {
+	day: string;
+	uptime_pct: number | null;
+	total: number;
+	up: number;
 }
 
 export interface Sample {

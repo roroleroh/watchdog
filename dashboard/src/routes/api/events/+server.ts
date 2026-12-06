@@ -3,18 +3,9 @@
  * The API key never reaches the client.
  */
 import type { RequestHandler } from './$types.js';
-import { SESSION_COOKIE, parseSession } from '$lib/server/auth.js';
 import { getSSEUrl, API_KEY } from '$lib/server/api.js';
 
-export const GET: RequestHandler = async ({ cookies }) => {
-	// Auth check
-	const sessionValue = cookies.get(SESSION_COOKIE);
-	const secret = process.env.SESSION_SECRET ?? 'dev-secret-not-for-production';
-	const session = sessionValue ? parseSession(sessionValue, secret) : null;
-	if (!session) {
-		return new Response('Unauthorized', { status: 401 });
-	}
-
+export const GET: RequestHandler = async ({ request }) => {
 	const isMock = process.env.MOCK === '1';
 
 	if (isMock) {
@@ -49,8 +40,8 @@ export const GET: RequestHandler = async ({ cookies }) => {
 			headers: {
 				Authorization: `Bearer ${API_KEY}`,
 				Accept: 'text/event-stream'
-			}
-			// No timeout — SSE is long-lived
+			},
+			signal: request.signal // close upstream when the browser goes away
 		});
 	} catch (err) {
 		return new Response(`Upstream SSE error: ${err}`, { status: 502 });

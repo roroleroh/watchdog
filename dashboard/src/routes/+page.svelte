@@ -2,8 +2,18 @@
 	import { goto } from '$app/navigation';
 	import type { PageData } from './$types.js';
 	import type { Target, TreeOwnerGroup } from '$lib/types.js';
-	import { timeAgo, fmtLatency, durationSince, getLatencyMs } from '$lib/utils/format.js';
+	import {
+		timeAgo,
+		fmtLatency,
+		durationSince,
+		getLatencyMs,
+		certDaysLeft,
+		certClass,
+		fmtUptime,
+		uptimeClass
+	} from '$lib/utils/format.js';
 	import { onMount } from 'svelte';
+	import Sparkline from '$lib/components/Sparkline.svelte';
 
 	export let data: PageData;
 
@@ -112,15 +122,8 @@
 		return map[s] ?? s;
 	}
 
-	function certDaysLeft(t: Target): number | null {
-		const v = t.last_result?.info?.tls_days_left ?? t.info?.tls_days_left;
-		return typeof v === 'number' ? v : null;
-	}
-
-	function certClass(days: number): string {
-		if (days < 3) return 'cert-crit';
-		if (days < 14) return 'cert-warn';
-		return '';
+	function otherTags(t: Target): string[] {
+		return (t.tags ?? []).filter((x) => x !== 'critical');
 	}
 
 	onMount(() => {
@@ -130,6 +133,14 @@
 			if (e.key === '/') {
 				e.preventDefault();
 				searchInput?.focus();
+			} else if ((e.key === 'j' || e.key === 'k') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+				// Rows are focusable and open on Enter; j/k just move focus between them.
+				const rows = [...document.querySelectorAll<HTMLElement>('tr.target-row')];
+				if (!rows.length) return;
+				e.preventDefault();
+				const i = rows.indexOf(document.activeElement as HTMLElement);
+				const next = e.key === 'j' ? Math.min(i + 1, rows.length - 1) : Math.max(i - 1, 0);
+				rows[i < 0 ? 0 : next].focus();
 			}
 		}
 		window.addEventListener('keydown', onKeydown);
@@ -395,15 +406,18 @@
 									{#if entry.target.tags?.includes('critical')}
 										<span class="tag critical">critical</span>
 									{/if}
-									{#each (entry.target.tags ?? [])
-										.filter((t) => t !== 'critical')
-										.slice(0, 2) as tag}
-										<span class="tag">{tag}</span>
+									{#each otherTags(entry.target).slice(0, 1) as tag}
+										<span class="tag" title={otherTags(entry.target).join(', ')}>{tag}</span>
 									{/each}
+									{#if otherTags(entry.target).length > 1}
+										<span class="tag-more" title={otherTags(entry.target).join(', ')}
+											>+{otherTags(entry.target).length - 1}</span
+										>
+									{/if}
 								</div>
 							</td>
 							<td class="col-sparkline">
-								<div class="sparkline-ph" aria-hidden="true"></div>
+								<Sparkline values={entry.stats?.latency_24h ?? []} />
 							</td>
 							<td class="num text-sm">
 								{#if entry.target.state !== 'paused' && getLatencyMs(entry.target.last_result) > 0}
@@ -412,8 +426,12 @@
 									<span class="text-muted">—</span>
 								{/if}
 							</td>
-							<td class="num text-sm text-muted">—</td>
-							<td class="num text-sm text-muted">—</td>
+							<td class="num text-sm {uptimeClass(entry.stats?.uptime_24h)}">
+								{fmtUptime(entry.stats?.uptime_24h)}
+							</td>
+							<td class="num text-sm {uptimeClass(entry.stats?.uptime_30d)}">
+								{fmtUptime(entry.stats?.uptime_30d)}
+							</td>
 							<td class="num text-sm">
 								{#if certDaysLeft(entry.target) != null}
 									<span class={certClass(certDaysLeft(entry.target)!)}
@@ -460,7 +478,7 @@
 									</div>
 								</td>
 								<td class="col-sparkline">
-									<div class="sparkline-ph" aria-hidden="true"></div>
+									<Sparkline values={child.stats?.latency_24h ?? []} />
 								</td>
 								<td class="num text-sm">
 									{#if child.target.state !== 'paused' && getLatencyMs(child.target.last_result) > 0}
@@ -469,8 +487,12 @@
 										<span class="text-muted">—</span>
 									{/if}
 								</td>
-								<td class="num text-sm text-muted">—</td>
-								<td class="num text-sm text-muted">—</td>
+								<td class="num text-sm {uptimeClass(child.stats?.uptime_24h)}">
+									{fmtUptime(child.stats?.uptime_24h)}
+								</td>
+								<td class="num text-sm {uptimeClass(child.stats?.uptime_30d)}">
+									{fmtUptime(child.stats?.uptime_30d)}
+								</td>
 								<td class="num text-sm">
 									{#if certDaysLeft(child.target) != null}
 										<span class={certClass(certDaysLeft(child.target)!)}
@@ -531,7 +553,21 @@
 	.tags-cell {
 		display: flex;
 		gap: 4px;
-		flex-wrap: wrap;
+		flex-wrap: nowrap;
+		align-items: center;
+		white-space: nowrap;
+	}
+
+	.tags-cell .tag:not(.critical) {
+		max-width: 110px;
+		overflow: hidden;
+		text-overflow: ellipsis;
+	}
+
+	.tag-more {
+		font-size: 11px;
+		color: var(--text-muted);
+		font-variant-numeric: tabular-nums;
 	}
 
 	.group-toggle {
@@ -552,14 +588,6 @@
 
 	.group-toggle:hover {
 		color: var(--text-subtle);
-	}
-
-	.sparkline-ph {
-		width: 120px;
-		height: 20px;
-		background: var(--bg-active);
-		border-radius: 2px;
-		opacity: 0.4;
 	}
 
 	.sev-badge {

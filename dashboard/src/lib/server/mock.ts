@@ -11,7 +11,8 @@ import type {
 	Summary,
 	MetricRow,
 	UptimeWindow,
-	Sample
+	DailyUptime,
+	TargetStats
 } from '../types.js';
 
 // ---- Owners ----------------------------------------------------------------
@@ -727,6 +728,27 @@ export function mockSummary(): Summary {
 
 // ---- Tree ------------------------------------------------------------------
 
+function mockStats(t: Target): TargetStats {
+	const base = t.type === 'http' ? 120 : t.type === 'ping' ? 6 : 15;
+	const latency_24h = Array.from({ length: 24 }, (_, i) => {
+		if (t.state === 'paused') return null;
+		if (t.state === 'down' && i >= 22) return null;
+		const wave = Math.sin((i + t.id) / 3) * 0.25 + ((i * 13 + t.id * 7) % 10) / 40;
+		return Math.round(base * (1 + wave) * 10) / 10;
+	});
+	const u24 =
+		t.state === 'down' ? 91.7 : t.state === 'degraded' ? 99.3 : t.state === 'paused' ? null : 100;
+	const u30 =
+		t.state === 'down'
+			? 99.71
+			: t.state === 'degraded'
+				? 99.86
+				: t.state === 'paused'
+					? null
+					: 99.98;
+	return { uptime_24h: u24, uptime_30d: u30, latency_24h };
+}
+
 export function mockTree(): { data: TreeOwnerGroup[] } {
 	const tree: TreeOwnerGroup[] = mockOwners.map((owner) => {
 		const topLevel = mockTargets.filter((t) => t.owner_id === owner.id && !t.parent_id);
@@ -734,7 +756,10 @@ export function mockTree(): { data: TreeOwnerGroup[] } {
 			owner,
 			targets: topLevel.map((t) => ({
 				target: t,
-				children: mockTargets.filter((c) => c.parent_id === t.id).map((c) => ({ target: c }))
+				stats: mockStats(t),
+				children: mockTargets
+					.filter((c) => c.parent_id === t.id)
+					.map((c) => ({ target: c, stats: mockStats(c) }))
 			}))
 		};
 	});
@@ -796,21 +821,21 @@ export function mockUptime(targetId: number): { data: UptimeWindow[] } {
 
 	return {
 		data: [
-			{ window: '24h0m0s', uptime_pct: pct24h, total: 1440, up: Math.round((1440 * pct24h) / 100) },
+			{ window: '24h', uptime_pct: pct24h, total: 1440, up: Math.round((1440 * pct24h) / 100) },
 			{
-				window: '168h0m0s',
+				window: '7d',
 				uptime_pct: pct7d,
 				total: 10080,
 				up: Math.round((10080 * pct7d) / 100)
 			},
 			{
-				window: '720h0m0s',
+				window: '30d',
 				uptime_pct: pct30d,
 				total: 43200,
 				up: Math.round((43200 * pct30d) / 100)
 			},
 			{
-				window: '2160h0m0s',
+				window: '90d',
 				uptime_pct: pct90d,
 				total: 129600,
 				up: Math.round((129600 * pct90d) / 100)
@@ -819,22 +844,26 @@ export function mockUptime(targetId: number): { data: UptimeWindow[] } {
 	};
 }
 
-// ---- Samples (90-day daily bars) ------------------------------------------
+// ---- Daily uptime (90-day strip) -----------------------------------------
 
-export function mockSamples(targetId: number): { data: Sample[] } {
+export function mockDaily(targetId: number): DailyUptime[] {
 	const t = mockTargets.find((t) => t.id === targetId);
-	const samples: Sample[] = [];
+	const out: DailyUptime[] = [];
 	const days = 90;
+	// Deterministic: a target "starts being monitored" 60 days ago for every 4th id.
+	const firstDay = targetId % 4 === 0 ? 30 : 0;
 	for (let i = 0; i < days; i++) {
-		const ts = new Date(now.getTime() - (days - i) * 86400 * 1000).toISOString();
-		let status = 'up';
-		if (t?.state === 'down' && i >= days - 1) status = 'down';
-		if (t?.state === 'degraded' && i >= days - 3) status = 'degraded';
-		samples.push({
-			ts,
-			status,
-			latency_ms: t?.type === 'http' ? 60 + Math.random() * 100 : 4 + Math.random() * 3
-		});
+		const day = new Date(now.getTime() - (days - 1 - i) * 86400 * 1000).toISOString().slice(0, 10);
+		if (i < firstDay) {
+			out.push({ day, uptime_pct: null, total: 0, up: 0 });
+			continue;
+		}
+		const total = 1440;
+		let pct = 100;
+		if ((i * 7 + targetId) % 41 === 0) pct = 99.4;
+		if (t?.state === 'down' && i === days - 1) pct = 92.5;
+		if (t?.state === 'degraded' && i >= days - 3) pct = 99.2;
+		out.push({ day, uptime_pct: pct, total, up: Math.round((total * pct) / 100) });
 	}
-	return { data: samples };
+	return out;
 }

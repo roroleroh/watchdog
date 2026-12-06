@@ -27,11 +27,16 @@ try {
 	const N = 32768;
 	const r = 8;
 	const p = 1;
-	const keylen = 32;
+	const keylen = 64;
 
 	const salt = randomBytes(16);
 	// @ts-ignore — overload types differ between Node versions
-	const hash = await scryptAsync(password, salt, keylen, { N, r, p });
+	const hash = await scryptAsync(password, salt, keylen, {
+		N,
+		r,
+		p,
+		maxmem: 128 * N * r + 16 * 1024 * 1024
+	});
 
 	console.log(
 		`\nDASHBOARD_PASSWORD_HASH=scrypt:N=${N},r=${r},p=${p}:${salt.toString('hex')}:${hash.toString('hex')}`

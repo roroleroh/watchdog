@@ -16,7 +16,7 @@ type ScryptFn = (
 	password: BinaryLike,
 	salt: BinaryLike,
 	keylen: number,
-	options: { N: number; r: number; p: number }
+	options: { N: number; r: number; p: number; maxmem?: number }
 ) => Promise<Buffer>;
 const scryptAsync = promisify(scryptCb) as unknown as ScryptFn;
 
@@ -41,6 +41,39 @@ export function clearRateLimit(ip: string): void {
 	loginAttempts.delete(ip);
 }
 
+// Node's default scrypt maxmem is 32 MiB, which N=32768,r=8 (128*N*r = 32 MiB) exceeds.
+export function scryptMaxmem(N: number, r: number): number {
+	return 128 * N * r + 16 * 1024 * 1024;
+}
+
+/** Return the session secret; refuse to run with a missing/weak one outside mock mode. */
+export function sessionSecret(): string {
+	const s = process.env.SESSION_SECRET ?? '';
+	if (s.length >= 32) return s;
+	if (process.env.MOCK === '1' || process.env.NODE_ENV === 'test')
+		return 'dev-secret-not-for-production';
+	throw new Error('SESSION_SECRET must be set (>= 32 chars)');
+}
+
+/** Only allow same-origin relative redirect targets ("/x", not "//host" or "/\host"). */
+export function safeNext(next: string | null | undefined): string {
+	if (!next || !next.startsWith('/') || next.startsWith('//') || next.startsWith('/\\')) return '/';
+	return next;
+}
+
+/**
+ * Client IP behind Traefik: Traefik appends the peer address to X-Forwarded-For, so the
+ * LAST entry is the one it saw; earlier entries are client-controlled.
+ */
+export function clientIp(xff: string | null, fallback: string): string {
+	if (!xff) return fallback;
+	const parts = xff
+		.split(',')
+		.map((s) => s.trim())
+		.filter(Boolean);
+	return parts[parts.length - 1] ?? fallback;
+}
+
 /** Verify a password against a stored scrypt hash */
 export async function verifyPassword(password: string, hash: string): Promise<boolean> {
 	// Format: scrypt:N=65536,r=8,p=1:<salt_hex>:<hash_hex>
@@ -53,7 +86,13 @@ export async function verifyPassword(password: string, hash: string): Promise<bo
 		const p = parseInt(params.p ?? '1');
 		const salt = Buffer.from(parts[2], 'hex');
 		const storedHash = Buffer.from(parts[3], 'hex');
-		const derived = (await scryptAsync(password, salt, 64, { N, r, p })) as Buffer;
+		if (storedHash.length < 16 || N > 1 << 20) return false;
+		const derived = await scryptAsync(password, salt, storedHash.length, {
+			N,
+			r,
+			p,
+			maxmem: scryptMaxmem(N, r)
+		});
 		return timingSafeEqual(derived, storedHash);
 	} catch {
 		return false;
@@ -68,7 +107,7 @@ export async function hashPassword(password: string): Promise<string> {
 	const N = parseInt(process.env.SCRYPT_N ?? '32768');
 	const r = 8,
 		p = 1;
-	const derived = (await scryptAsync(password, salt, 64, { N, r, p })) as Buffer;
+	const derived = await scryptAsync(password, salt, 64, { N, r, p, maxmem: scryptMaxmem(N, r) });
 	return `scrypt:N=${N},r=${r},p=${p}:${salt.toString('hex')}:${derived.toString('hex')}`;
 }
 

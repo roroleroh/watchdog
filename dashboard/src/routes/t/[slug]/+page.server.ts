@@ -25,7 +25,7 @@ export const load: PageServerLoad = async ({ params, url }) => {
 		const metricNames = sortMetricNames([...metricMap.keys()]);
 
 		const uptimeData = mock.mockUptime(target.id);
-		const samplesData = mock.mockSamples(target.id);
+		const daily = mock.mockDaily(target.id);
 
 		const incidents = mock.mockIncidents.filter((i) => i.target_id === target.id);
 
@@ -37,7 +37,7 @@ export const load: PageServerLoad = async ({ params, url }) => {
 			metrics: Object.fromEntries(metricMap),
 			metricNames,
 			uptime: uptimeData.data,
-			samples: samplesData.data,
+			daily,
 			incidents,
 			range
 		};
@@ -52,7 +52,7 @@ export const load: PageServerLoad = async ({ params, url }) => {
 
 	const [owner, uptimeRes, incRes] = await Promise.all([
 		api.getOwner(String(target.owner_id)).catch(() => null),
-		api.getUptime(target.id).catch(() => ({ data: [] })),
+		api.getUptime(target.id).catch(() => ({ data: [], daily: [] })),
 		api.getIncidents({ target: String(target.id) }).catch(() => ({ data: [] }))
 	]);
 
@@ -83,12 +83,6 @@ export const load: PageServerLoad = async ({ params, url }) => {
 	const metricMap = pivotMetrics(metricsRes.data);
 	const metricNames = sortMetricNames([...metricMap.keys()]);
 
-	const samplesRes = await api
-		.getSamples(target.id, {
-			from: new Date(now.getTime() - 90 * 86400 * 1000).toISOString()
-		})
-		.catch(() => ({ data: [] }));
-
 	return {
 		target,
 		owner,
@@ -97,7 +91,7 @@ export const load: PageServerLoad = async ({ params, url }) => {
 		metrics: Object.fromEntries(metricMap),
 		metricNames,
 		uptime: uptimeRes.data,
-		samples: samplesRes.data,
+		daily: uptimeRes.daily,
 		incidents: incRes.data,
 		range
 	};

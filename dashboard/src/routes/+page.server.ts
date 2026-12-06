@@ -42,7 +42,7 @@ export const load: PageServerLoad = async ({ url }) => {
 	for (const group of tree.data) {
 		for (const entry of group.targets) {
 			targetMap[String(entry.target.id)] = entry.target;
-			for (const child of entry.children) {
+			for (const child of entry.children ?? []) {
 				targetMap[String(child.target.id)] = child.target;
 			}
 		}

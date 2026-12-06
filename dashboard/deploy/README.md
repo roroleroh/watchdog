@@ -31,14 +31,13 @@ nano /srv/watchdog-dashboard/.env
 
 Required env vars:
 
-| Variable                  | Description                                               |
-| ------------------------- | --------------------------------------------------------- |
-| `WATCHDOG_API_URL`        | Base URL of the watchdog API, e.g. `http://watchdog:8080` |
-| `WATCHDOG_API_KEY`        | API key (Bearer token)                                    |
-| `DASHBOARD_PASSWORD_HASH` | Hash from step 1 (`scrypt:N=32768,r=8,p=1:…`)             |
-| `SESSION_SECRET`          | 32+ random bytes, hex or base64 — `openssl rand -hex 32`  |
-| `ORIGIN`                  | Public URL, e.g. `https://watchdog.example.com`           |
-| `DOMAIN`                  | Same hostname without scheme (used by Traefik label)      |
+| Variable                  | Description                                                                           |
+| ------------------------- | ------------------------------------------------------------------------------------- |
+| `WATCHDOG_API_URL`        | Watchdog API base incl. `/api/v1`, e.g. `https://watchdog-api.ares-studio.net/api/v1` |
+| `WATCHDOG_API_KEY`        | API key (Bearer token)                                                                |
+| `DASHBOARD_PASSWORD_HASH` | Hash from step 1 (`scrypt:N=32768,r=8,p=1:…`)                                         |
+| `SESSION_SECRET`          | 32+ random bytes, hex or base64 — `openssl rand -hex 32`                              |
+| `ORIGIN`                  | Public URL: `https://uptime.ares-studio.net`                                          |
 
 ## 3 — Copy deploy files to the server
 
@@ -55,7 +54,7 @@ docker compose -f /srv/watchdog-dashboard/docker-compose.yml pull
 docker compose -f /srv/watchdog-dashboard/docker-compose.yml up -d
 ```
 
-Verify: `curl -s https://watchdog.example.com/healthz` should return `{"status":"ok"}`.
+Verify: `curl -s https://uptime.ares-studio.net/healthz` should return `{"status":"ok"}`.
 
 ## 5 — Set up automatic updates (systemd timer)
 
