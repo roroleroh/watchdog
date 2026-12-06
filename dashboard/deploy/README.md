@@ -99,3 +99,8 @@ To test the UI without a real watchdog backend:
 ```sh
 MOCK=1 docker compose -f /srv/watchdog-dashboard/docker-compose.yml up -d
 ```
+
+## Changing the password
+
+On the server, run `/srv/watchdog-dashboard/set-password.sh`. It prompts for the new password
+(hidden), hashes it inside the dashboard image, updates `.env` and restarts the container.
