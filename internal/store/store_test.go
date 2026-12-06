@@ -435,3 +435,59 @@ func TestInsertSampleAndMetrics(t *testing.T) {
 		t.Errorf("battery: got %v, want 85.0", found["battery"])
 	}
 }
+
+func TestDeleteTargetCascades(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	owner, _ := db.GetOwnerBySlug(ctx, "internal")
+	mk := func(slug string, parent *int64) *Target {
+		tg := &Target{
+			Slug: slug, Name: slug, OwnerID: owner.ID, Type: "heartbeat", ParentID: parent,
+			Tags: []string{}, IntervalS: 60, TimeoutS: 10,
+			FailThreshold: 2, RecoverThreshold: 1, Enabled: true, State: StateDown,
+		}
+		if err := db.CreateTarget(ctx, tg); err != nil {
+			t.Fatal(err)
+		}
+		return tg
+	}
+	tablet := mk("tablet", nil)
+	printer := mk("printer", &tablet.ID)
+	other := mk("other", nil)
+
+	for _, tid := range []int64{tablet.ID, printer.ID} {
+		if err := db.CreateIncident(ctx, &Incident{TargetID: tid, Kind: "down", Severity: "critical", OpenedAt: time.Now().UTC(), Message: "x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// An incident on another target suppressed by the tablet must survive with the reference cleared.
+	sup := &Incident{TargetID: other.ID, Kind: "down", Severity: "critical", OpenedAt: time.Now().UTC(), Message: "y", SuppressedByTargetID: &tablet.ID}
+	if err := db.CreateIncident(ctx, sup); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateAPIKey(ctx, &APIKey{Name: "tablet-key", Hash: "h1", Scope: "ingest", TargetID: &tablet.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.InsertEvent(ctx, &Event{Ts: time.Now().UTC(), Kind: "state_change", TargetID: &tablet.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.DeleteTarget(ctx, tablet.ID); err != nil {
+		t.Fatalf("DeleteTarget: %v", err)
+	}
+	for _, id := range []int64{tablet.ID, printer.ID} {
+		if got, _ := db.GetTarget(ctx, id); got != nil {
+			t.Errorf("target %d still exists", id)
+		}
+	}
+	if k, _ := db.GetAPIKeyByHash(ctx, "h1"); k != nil {
+		t.Error("ingest key bound to deleted target must be revoked")
+	}
+	got, err := db.GetIncident(ctx, sup.ID)
+	if err != nil || got == nil {
+		t.Fatalf("suppressed incident on other target was lost: %v", err)
+	}
+	if got.SuppressedByTargetID != nil {
+		t.Error("suppressed_by_target_id should be cleared")
+	}
+}

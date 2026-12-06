@@ -686,10 +686,50 @@ func (s *DB) UpdateTarget(ctx context.Context, t *Target) error {
 }
 
 // DeleteTarget deletes a target and all associated data.
+// DeleteTarget deletes a target and its whole subtree (auto-created children such as
+// heartbeat components and Pterodactyl servers). Incidents of deleted targets are removed,
+// ingest keys bound to them are revoked (never widened to unbound keys), and audit events
+// are kept with target_id cleared.
 func (s *DB) DeleteTarget(ctx context.Context, id int64) error {
 	return s.Write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `DELETE FROM targets WHERE id=?`, id)
-		return err
+		rows, err := tx.QueryContext(ctx, `
+			WITH RECURSIVE sub(id) AS (
+				SELECT id FROM targets WHERE id = ?
+				UNION ALL
+				SELECT t.id FROM targets t JOIN sub ON t.parent_id = sub.id
+			) SELECT id FROM sub`, id)
+		if err != nil {
+			return err
+		}
+		var ids []int64
+		for rows.Next() {
+			var v int64
+			if err := rows.Scan(&v); err != nil {
+				rows.Close()
+				return err
+			}
+			ids = append(ids, v)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		// Children first so parent_id references never dangle.
+		for i := len(ids) - 1; i >= 0; i-- {
+			tid := ids[i]
+			for _, q := range []string{
+				`UPDATE incidents SET suppressed_by_target_id = NULL WHERE suppressed_by_target_id = ?`,
+				`DELETE FROM incidents WHERE target_id = ?`,
+				`UPDATE events SET target_id = NULL WHERE target_id = ?`,
+				`DELETE FROM api_keys WHERE target_id = ?`,
+				`DELETE FROM targets WHERE id = ?`,
+			} {
+				if _, err := tx.ExecContext(ctx, q, tid); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	})
 }
 
@@ -1344,6 +1384,10 @@ func (s *DB) UpdateRule(ctx context.Context, r *Rule) error {
 
 func (s *DB) DeleteRule(ctx context.Context, id int64) error {
 	return s.Write(ctx, func(tx *sql.Tx) error {
+		// Keep incident history; just detach it from the deleted rule.
+		if _, err := tx.ExecContext(ctx, `UPDATE incidents SET rule_id = NULL WHERE rule_id = ?`, id); err != nil {
+			return err
+		}
 		_, err := tx.ExecContext(ctx, `DELETE FROM rules WHERE id=?`, id)
 		return err
 	})
