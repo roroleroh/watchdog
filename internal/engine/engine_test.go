@@ -576,3 +576,32 @@ func TestHeartbeatMissedComponentUnknown(t *testing.T) {
 		t.Errorf("expected state=unknown for missed component, got %s", child.State)
 	}
 }
+
+func TestRulesSkippedWhenDown(t *testing.T) {
+	s := newTestStore(t)
+	e := newTestEngine(t, s, &fakeNotifier{})
+	ctx := context.Background()
+	setupTarget(t, s, "slow-or-down", []string{"critical"})
+
+	threshold := 4000.0
+	s.CreateRule(ctx, &store.Rule{
+		Name: "slow", Selector: []byte(`{"slugs": ["slow-or-down"]}`),
+		Metric: strPtr("latency_ms"), Op: strPtr(">"), Value: &threshold,
+		Severity: "warning", Enabled: true,
+	})
+
+	tgt, _ := s.GetTargetBySlug(ctx, "slow-or-down")
+	// A timed-out check reports latency == timeout; it must not also open a "slow" incident.
+	e.ProcessResult(ctx, ResultWithTarget{
+		Target:    tgt,
+		Result:    checks.Result{Status: checks.StatusDown, Error: "timeout", Metrics: map[string]float64{"latency_ms": 10000}},
+		CheckedAt: time.Now(),
+	})
+	open := true
+	incidents, _ := s.ListIncidents(ctx, store.IncidentFilter{Open: &open, TargetID: &tgt.ID})
+	for _, inc := range incidents {
+		if inc.Kind == "threshold" {
+			t.Fatalf("threshold incident opened for a down result: %+v", inc)
+		}
+	}
+}

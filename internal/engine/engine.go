@@ -628,6 +628,11 @@ func (e *Engine) evaluateRules(ctx context.Context, t *store.Target, r ResultWit
 		if rule.Metric == nil || rule.Op == nil {
 			continue
 		}
+		// A failed check's metrics (e.g. latency = the timeout) are not meaningful, and the
+		// down incident already covers it. Only "absent" rules still apply.
+		if r.Result.Status == checks.StatusDown && *rule.Op != "absent" {
+			continue
+		}
 		if err := e.evaluateRule(ctx, rule, t, r, now, ownerSlug); err != nil {
 			e.log.Error("evaluate rule", "rule", rule.ID, "target", t.Slug, "err", err)
 		}
