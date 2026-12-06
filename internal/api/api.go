@@ -883,6 +883,28 @@ func (s *Server) handleTree(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
+	// ?stats=1 attaches uptime 24h/30d and an hourly 24h latency series to every node.
+	if r.URL.Query().Get("stats") == "1" {
+		stats, err := s.store.GetTargetStats(r.Context())
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+		var attach func(items []*store.TreeItem)
+		attach = func(items []*store.TreeItem) {
+			for _, it := range items {
+				if st := stats[it.Target.ID]; st != nil {
+					it.Stats = st
+				} else {
+					it.Stats = &store.TargetStats{Latency24h: make([]*float64, 24)}
+				}
+				attach(it.Children)
+			}
+		}
+		for _, n := range tree {
+			attach(n.Targets)
+		}
+	}
 	s.writeJSON(w, http.StatusOK, map[string]interface{}{"data": tree})
 }
 
@@ -1399,10 +1421,23 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 
 	includeSamples := r.URL.Query().Get("samples") == "1"
 
+	// The server's WriteTimeout would cut the stream after a minute; lift it for this handler.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+
+	// Send headers now (clients treat the stream as open only once they arrive) and keep
+	// proxies from timing out an idle stream.
+	fmt.Fprint(w, ": connected\n\n")
+	flusher.Flush()
+	keepalive := time.NewTicker(25 * time.Second)
+	defer keepalive.Stop()
+
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-keepalive.C:
+			fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
 		case ev, ok := <-ch:
 			if !ok {
 				return

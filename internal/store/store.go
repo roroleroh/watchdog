@@ -1067,6 +1067,110 @@ func (s *DB) GetDailyUptime(ctx context.Context, targetID int64, days int) ([]*D
 	return out, nil
 }
 
+// TargetStats is the per-target summary shown in overview tables.
+type TargetStats struct {
+	Uptime24h *float64 `json:"uptime_24h"`
+	Uptime30d *float64 `json:"uptime_30d"`
+	// Latency24h holds 24 hourly average latencies (ms) of non-down checks, oldest first;
+	// null where there were none.
+	Latency24h []*float64 `json:"latency_24h"`
+}
+
+func pctPtr(up, total int64) *float64 {
+	if total == 0 {
+		return nil
+	}
+	p := float64(up) / float64(total) * 100
+	return &p
+}
+
+// GetTargetStats computes TargetStats for every target in a few grouped queries.
+func (s *DB) GetTargetStats(ctx context.Context) (map[int64]*TargetStats, error) {
+	now := time.Now().UTC()
+	firstHour := now.Unix()/3600 - 23
+	out := make(map[int64]*TargetStats)
+	get := func(id int64) *TargetStats {
+		st := out[id]
+		if st == nil {
+			st = &TargetStats{Latency24h: make([]*float64, 24)}
+			out[id] = st
+		}
+		return st
+	}
+
+	// Last 24h: uptime and hourly latency, from raw samples.
+	type cnt struct{ up, total int64 }
+	day := make(map[int64]cnt)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT target_id, ts/3600, SUM(`+upStatusSQL+`), COUNT(*),
+		       AVG(CASE WHEN status<>0 THEN latency_ms END)
+		FROM samples WHERE ts >= ? GROUP BY target_id, ts/3600`, now.Add(-24*time.Hour).Unix())
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id, hour, up, total int64
+		var lat sql.NullFloat64
+		if err := rows.Scan(&id, &hour, &up, &total, &lat); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		c := day[id]
+		day[id] = cnt{c.up + up, c.total + total}
+		if i := hour - firstHour; lat.Valid && i >= 0 && i < 24 {
+			v := lat.Float64
+			get(id).Latency24h[i] = &v
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for id, c := range day {
+		get(id).Uptime24h = pctPtr(c.up, c.total)
+	}
+
+	// Last 30d: whichever of raw samples / hourly rollups saw more checks.
+	month := make(map[int64]cnt)
+	from30 := now.Add(-30 * 24 * time.Hour).Unix()
+	collect := func(q string, args ...interface{}) error {
+		rows, err := s.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			var c cnt
+			if err := rows.Scan(&id, &c.up, &c.total); err != nil {
+				return err
+			}
+			if c.total > month[id].total {
+				month[id] = c
+			}
+		}
+		return rows.Err()
+	}
+	if err := collect(`SELECT target_id, SUM(`+upStatusSQL+`), COUNT(*) FROM samples
+	                   WHERE ts >= ? GROUP BY target_id`, from30); err != nil {
+		return nil, err
+	}
+	upID, err := s.lookupMetricName(ctx, uptimeMetric)
+	if err != nil {
+		return nil, err
+	}
+	if upID != 0 {
+		if err := collect(`SELECT target_id, SUM(up_count), SUM(total_count) FROM rollups_1h
+		                   WHERE name_id=? AND bucket_ts >= ? GROUP BY target_id`, upID, from30/3600*3600); err != nil {
+			return nil, err
+		}
+	}
+	for id, c := range month {
+		get(id).Uptime30d = pctPtr(c.up, c.total)
+	}
+	return out, nil
+}
+
 // ---- Incidents ----
 
 // CreateIncident inserts a new incident.
@@ -1999,8 +2103,9 @@ type TreeNode struct {
 }
 
 type TreeItem struct {
-	Target   *Target     `json:"target"`
-	Children []*TreeItem `json:"children"`
+	Target   *Target      `json:"target"`
+	Children []*TreeItem  `json:"children"`
+	Stats    *TargetStats `json:"stats,omitempty"` // only with GET /tree?stats=1
 }
 
 func (s *DB) GetTree(ctx context.Context) ([]*TreeNode, error) {

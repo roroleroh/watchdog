@@ -577,3 +577,54 @@ func TestRollupsIdempotentWithUptime(t *testing.T) {
 		t.Errorf("daily totals sum to %d, want 10", seen)
 	}
 }
+
+func TestGetTargetStats(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	owner, _ := db.GetOwnerBySlug(ctx, "internal")
+	target := &Target{
+		Slug: "stats-test", Name: "Stats Test", OwnerID: owner.ID, Type: "http",
+		Tags: []string{}, IntervalS: 60, TimeoutS: 10,
+		FailThreshold: 2, RecoverThreshold: 1, Enabled: true, State: StateUnknown,
+	}
+	if err := db.CreateTarget(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	add := func(ago time.Duration, st Status, lat float64) {
+		s := &Sample{TargetID: target.ID, Ts: now.Add(-ago), Status: st, LatencyMs: &lat}
+		if err := db.InsertSample(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(time.Minute, StatusUp, 100)
+	add(2*time.Minute, StatusUp, 200)
+	add(3*time.Minute, StatusDown, 10000) // down latency must not pollute the series
+	add(3*24*time.Hour, StatusDown, 0)    // outside 24h, inside 30d
+
+	stats, err := db.GetTargetStats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := stats[target.ID]
+	if st == nil || st.Uptime24h == nil || st.Uptime30d == nil {
+		t.Fatalf("missing stats: %+v", st)
+	}
+	if got := *st.Uptime24h; got < 66.6 || got > 66.7 {
+		t.Errorf("uptime_24h = %v, want 66.67", got)
+	}
+	if got := *st.Uptime30d; got != 50 {
+		t.Errorf("uptime_30d = %v, want 50", got)
+	}
+	if len(st.Latency24h) != 24 {
+		t.Fatalf("latency_24h len %d", len(st.Latency24h))
+	}
+	last := st.Latency24h[23]
+	if last == nil {
+		// samples may straddle an hour boundary
+		last = st.Latency24h[22]
+	}
+	if last == nil || *last > 200 {
+		t.Errorf("latest hourly latency = %v, want <= 200 (down sample excluded)", last)
+	}
+}
