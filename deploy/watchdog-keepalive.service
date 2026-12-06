@@ -1,0 +1,19 @@
+[Unit]
+Description=Watchdog Oracle keepalive (CPU pi spigot)
+After=network.target
+
+[Service]
+Type=simple
+User=watchdog
+Group=watchdog
+ExecStart=/opt/watchdog/current/watchdog keepalive
+Restart=on-failure
+RestartSec=10
+
+# Keep CPU impact minimal — this is a background niceness task
+Nice=19
+CPUWeight=1
+MemoryMax=20M
+
+[Install]
+WantedBy=multi-user.target

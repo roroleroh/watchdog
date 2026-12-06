@@ -1,0 +1,39 @@
+# /etc/watchdog/config.yaml — example configuration
+# Copy this file to /etc/watchdog/config.yaml and edit as needed.
+# Secrets can be overridden via environment variables (see below).
+
+listen: 127.0.0.1:8080          # Caddy terminates TLS in front
+db_path: /var/lib/watchdog/watchdog.db
+public_dashboard_url: https://uptime.ares-studio.net
+workers: 32
+cors_origins:
+  - https://uptime.ares-studio.net
+
+retention:
+  raw: 168h          # 7 days of raw samples
+  rollup_5m: 2160h   # 90 days of 5-minute rollups
+  rollup_1h: 17520h  # 2 years of hourly rollups
+
+ntfy:
+  url: https://ntfy.ares-studio.net
+  topic: watchdog-CHANGE_ME   # generate a random suffix
+  token: tk_CHANGE_ME         # or use env WATCHDOG_NTFY_TOKEN
+  reminder_every: 1h          # re-notify while critical incident stays open
+
+defaults:
+  interval: 60s
+  timeout: 10s
+  fail_threshold: 2
+  recover_threshold: 1
+
+go_mem_limit: 150MiB
+
+# Environment variable overrides:
+#   WATCHDOG_NTFY_TOKEN    - override ntfy.token
+#   WATCHDOG_NTFY_URL      - override ntfy.url
+#   WATCHDOG_NTFY_TOPIC    - override ntfy.topic
+#   WATCHDOG_LISTEN        - override listen address
+#   WATCHDOG_DB_PATH       - override db_path
+#   WATCHDOG_CONFIG        - path to this config file (default /etc/watchdog/config.yaml)
+#   WATCHDOG_API_BASE      - base URL for API (used in notification ack links)
+#   WATCHDOG_KEEPALIVE_TARGET_PCT - target CPU % for keepalive (default 25)

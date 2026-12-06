@@ -1,0 +1,10 @@
+# Caddyfile for watchdog + ntfy
+# Replace domains with actual ones once DNS is confirmed.
+
+watchdog-api.ares-studio.net {
+    reverse_proxy 127.0.0.1:8080
+}
+
+ntfy.ares-studio.net {
+    reverse_proxy 127.0.0.1:2586
+}

@@ -1,0 +1,35 @@
+[Unit]
+Description=Watchdog monitoring service
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=watchdog
+Group=watchdog
+ExecStart=/opt/watchdog/current/watchdog serve
+WorkingDirectory=/var/lib/watchdog
+Restart=on-failure
+RestartSec=5
+
+# Memory limit: 150 MiB hard limit via cgroup, GOMEMLIMIT is set in config
+MemoryMax=200M
+# Allow binding to low ports via capabilities if needed in future
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+
+# Environment
+Environment="WATCHDOG_CONFIG=/etc/watchdog/config.yaml"
+# Uncomment and set secrets here or in /etc/watchdog/secrets.env:
+# EnvironmentFile=/etc/watchdog/secrets.env
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/watchdog
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

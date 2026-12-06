@@ -1,0 +1,24 @@
+# ntfy server configuration
+# Place at /etc/ntfy/server.yml
+
+base-url: https://ntfy.ares-studio.net
+listen-http: :2586
+
+# Required for iOS push notifications
+upstream-base-url: https://ntfy.sh
+
+# Deny all anonymous access
+auth-default-access: deny-all
+
+# Cache
+cache-file: /var/cache/ntfy/cache.db
+cache-duration: 12h
+
+# Attachments
+attachment-cache-dir: /var/cache/ntfy/attachments
+attachment-total-size-limit: 5G
+attachment-file-size-limit: 15M
+attachment-expiry-duration: 3h
+
+# Log
+log-level: info

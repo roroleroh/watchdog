@@ -1,0 +1,10 @@
+[Unit]
+Description=Watchdog auto-update (one shot)
+After=network.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/opt/watchdog/update.sh
+StandardOutput=journal
+StandardError=journal

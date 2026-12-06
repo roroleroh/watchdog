@@ -1,0 +1,11 @@
+[Unit]
+Description=Watchdog auto-update timer (every 5 minutes)
+Requires=watchdog-update.service
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+Unit=watchdog-update.service
+
+[Install]
+WantedBy=timers.target
