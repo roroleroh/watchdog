@@ -1,0 +1,304 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"testing"
+	"time"
+)
+
+func newTestDB(t *testing.T) *DB {
+	t.Helper()
+	f, err := os.CreateTemp("", "watchdog-test-*.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	t.Cleanup(func() { os.Remove(f.Name()) })
+
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	db, err := Open(context.Background(), f.Name(), log)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+func TestOwnerCRUD(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	// Create
+	o := &Owner{Slug: "acme", Name: "Acme Corp", Kind: "customer"}
+	if err := db.CreateOwner(ctx, o); err != nil {
+		t.Fatal(err)
+	}
+	if o.ID == 0 {
+		t.Error("expected non-zero ID after create")
+	}
+
+	// Get
+	got, err := db.GetOwnerBySlug(ctx, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Name != "Acme Corp" {
+		t.Errorf("unexpected owner: %+v", got)
+	}
+
+	// List
+	all, err := db.ListOwners(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, ow := range all {
+		if ow.Slug == "acme" {
+			found = true
+		}
+	}
+	if !found {
+		t.Error("acme not in list")
+	}
+
+	// Update
+	o.Name = "Acme Updated"
+	if err := db.UpdateOwner(ctx, o); err != nil {
+		t.Fatal(err)
+	}
+	got2, _ := db.GetOwner(ctx, o.ID)
+	if got2.Name != "Acme Updated" {
+		t.Errorf("update: got %q", got2.Name)
+	}
+
+	// Delete
+	if err := db.DeleteOwner(ctx, o.ID); err != nil {
+		t.Fatal(err)
+	}
+	got3, err := db.GetOwnerBySlug(ctx, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got3 != nil {
+		t.Error("expected nil after delete")
+	}
+}
+
+func TestTargetCRUD(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	// Get the seeded internal owner
+	owner, err := db.GetOwnerBySlug(ctx, "internal")
+	if err != nil || owner == nil {
+		t.Fatal("internal owner not seeded")
+	}
+
+	target := &Target{
+		Slug:             "test-http",
+		Name:             "Test HTTP",
+		OwnerID:          owner.ID,
+		Type:             "http",
+		Tags:             []string{"critical", "env:prod"},
+		IntervalS:        60,
+		TimeoutS:         10,
+		FailThreshold:    2,
+		RecoverThreshold: 1,
+		Enabled:          true,
+		State:            StateUnknown,
+	}
+	if err := db.CreateTarget(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+
+	// Get by slug
+	got, err := db.GetTargetBySlug(ctx, "test-http")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Type != "http" {
+		t.Fatalf("unexpected target: %+v", got)
+	}
+	if !got.HasTag("critical") {
+		t.Error("missing critical tag")
+	}
+
+	// Update state
+	got.State = StateUp
+	now := time.Now().UTC()
+	got.StateSince = &now
+	if err := db.UpdateTarget(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+
+	got2, _ := db.GetTarget(ctx, got.ID)
+	if got2.State != StateUp {
+		t.Errorf("state: got %q", got2.State)
+	}
+
+	// Delete
+	if err := db.DeleteTarget(ctx, got.ID); err != nil {
+		t.Fatal(err)
+	}
+	got3, _ := db.GetTarget(ctx, got.ID)
+	if got3 != nil {
+		t.Error("expected nil after delete")
+	}
+}
+
+func TestSamplesAndMetrics(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	owner, _ := db.GetOwnerBySlug(ctx, "internal")
+	target := &Target{
+		Slug: "t1", Name: "T1", OwnerID: owner.ID, Type: "http",
+		Tags: []string{}, IntervalS: 60, TimeoutS: 10,
+		FailThreshold: 2, RecoverThreshold: 1, Enabled: true, State: StateUnknown,
+	}
+	db.CreateTarget(ctx, target)
+
+	now := time.Now().UTC()
+	lat := 123.4
+	sample := &Sample{TargetID: target.ID, Ts: now, Status: StatusUp, LatencyMs: &lat}
+	if err := db.InsertSample(ctx, sample); err != nil {
+		t.Fatal(err)
+	}
+
+	metrics := map[string]float64{"latency_ms": 123.4, "dns_ms": 5.0}
+	if err := db.InsertMetrics(ctx, target.ID, now, metrics); err != nil {
+		t.Fatal(err)
+	}
+
+	// Query samples
+	samples, err := db.GetSamples(ctx, target.ID, now.Add(-time.Minute), now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(samples) != 1 {
+		t.Errorf("expected 1 sample, got %d", len(samples))
+	}
+
+	// Query metrics
+	mrows, err := db.GetMetrics(ctx, target.ID, nil, now.Add(-time.Minute), now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mrows) != 2 {
+		t.Errorf("expected 2 metric rows, got %d", len(mrows))
+	}
+}
+
+func TestIncidentCRUD(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	owner, _ := db.GetOwnerBySlug(ctx, "internal")
+	target := &Target{
+		Slug: "t2", Name: "T2", OwnerID: owner.ID, Type: "http",
+		Tags: []string{}, IntervalS: 60, TimeoutS: 10,
+		FailThreshold: 2, RecoverThreshold: 1, Enabled: true, State: StateDown,
+	}
+	db.CreateTarget(ctx, target)
+
+	ackTok := "tok123"
+	inc := &Incident{
+		TargetID: target.ID, Kind: "down", Severity: "critical",
+		OpenedAt: time.Now().UTC(), Message: "host is down",
+		AckToken: &ackTok,
+	}
+	if err := db.CreateIncident(ctx, inc); err != nil {
+		t.Fatal(err)
+	}
+	if inc.ID == 0 {
+		t.Error("expected non-zero incident ID")
+	}
+
+	// Get open incident
+	got, err := db.GetOpenIncident(ctx, target.ID, "down")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Message != "host is down" {
+		t.Fatalf("unexpected incident: %+v", got)
+	}
+
+	// Close incident
+	if err := db.CloseIncident(ctx, inc.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	got2, _ := db.GetIncident(ctx, inc.ID)
+	if got2.ClosedAt == nil {
+		t.Error("expected closed_at to be set")
+	}
+
+	// Ack by token
+	inc2 := &Incident{
+		TargetID: target.ID, Kind: "down", Severity: "critical",
+		OpenedAt: time.Now().UTC(), Message: "host down again",
+		AckToken: strPtr("tok456"),
+	}
+	db.CreateIncident(ctx, inc2)
+	acked, err := db.AckIncidentByToken(ctx, "tok456")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if acked == nil {
+		t.Error("expected acked incident")
+	}
+}
+
+func TestAPIKeyCRUD(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	k := &APIKey{Name: "test-key", Hash: "deadbeef", Scope: "admin"}
+	if err := db.CreateAPIKey(ctx, k); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := db.GetAPIKeyByHash(ctx, "deadbeef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Name != "test-key" {
+		t.Fatalf("unexpected key: %+v", got)
+	}
+	if got.Scope != "admin" {
+		t.Errorf("scope: got %q", got.Scope)
+	}
+}
+
+func TestSummary(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	owner, _ := db.GetOwnerBySlug(ctx, "internal")
+	for i, state := range []TargetState{StateUp, StateUp, StateDown, StateUnknown} {
+		target := &Target{
+			Slug: fmt.Sprintf("t%d", i), Name: fmt.Sprintf("T%d", i),
+			OwnerID: owner.ID, Type: "http",
+			Tags: []string{}, IntervalS: 60, TimeoutS: 10,
+			FailThreshold: 2, RecoverThreshold: 1, Enabled: true, State: state,
+		}
+		if err := db.CreateTarget(ctx, target); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sum, err := db.GetSummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.StateCounts["up"] != 2 {
+		t.Errorf("up: got %d, want 2", sum.StateCounts["up"])
+	}
+	if sum.StateCounts["down"] != 1 {
+		t.Errorf("down: got %d, want 1", sum.StateCounts["down"])
+	}
+}
+
+func strPtr(s string) *string { return &s }

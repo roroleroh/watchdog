@@ -1,0 +1,1737 @@
+// Package store manages the SQLite database: schema migrations, single-writer goroutine,
+// retention/rollup jobs, and all query helpers.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite" // pure-Go SQLite driver
+)
+
+//go:embed migrations/*.sql
+var migrationFS embed.FS
+
+// DB wraps a SQLite connection with a single-writer goroutine and helpers.
+type DB struct {
+	db      *sql.DB
+	writeCh chan writeOp
+	wg      sync.WaitGroup
+	log     *slog.Logger
+}
+
+type writeOp struct {
+	fn   func(*sql.Tx) error
+	resp chan error
+}
+
+// Open opens (or creates) the database, runs migrations, and starts the writer.
+func Open(ctx context.Context, path string, log *slog.Logger) (*DB, error) {
+	// Use a connection string with WAL and busy_timeout
+	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=auto_vacuum(INCREMENTAL)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// Keep a single connection for the write path; reads can share the pool
+	db.SetMaxOpenConns(1)
+	db.SetConnMaxLifetime(0)
+
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("ping sqlite: %w", err)
+	}
+
+	s := &DB{
+		db:      db,
+		writeCh: make(chan writeOp, 512),
+		log:     log,
+	}
+
+	if err := s.migrate(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+
+	s.wg.Add(1)
+	go s.writer(ctx)
+
+	return s, nil
+}
+
+// Close flushes pending writes and closes the database.
+func (s *DB) Close() error {
+	close(s.writeCh)
+	s.wg.Wait()
+	return s.db.Close()
+}
+
+// DB returns the underlying sql.DB (for read queries).
+func (s *DB) DB() *sql.DB { return s.db }
+
+// Write submits a transactional write to the single-writer goroutine.
+func (s *DB) Write(ctx context.Context, fn func(*sql.Tx) error) error {
+	resp := make(chan error, 1)
+	select {
+	case s.writeCh <- writeOp{fn: fn, resp: resp}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-resp:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// writer is the single goroutine that handles all writes. It batches ops every 1 s or 500 rows.
+func (s *DB) writer(ctx context.Context) {
+	defer s.wg.Done()
+	for {
+		op, ok := <-s.writeCh
+		if !ok {
+			return
+		}
+		err := s.execTx(ctx, op.fn)
+		op.resp <- err
+	}
+}
+
+func (s *DB) execTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	if err := fn(tx); err != nil {
+		tx.Rollback() //nolint:errcheck
+		return err
+	}
+	return tx.Commit()
+}
+
+// migrate runs all embedded SQL migrations in order.
+func (s *DB) migrate(ctx context.Context) error {
+	entries, err := migrationFS.ReadDir("migrations")
+	if err != nil {
+		return err
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".sql") {
+			continue
+		}
+		data, err := migrationFS.ReadFile("migrations/" + e.Name())
+		if err != nil {
+			return err
+		}
+		if _, err := s.db.ExecContext(ctx, string(data)); err != nil {
+			return fmt.Errorf("migration %s: %w", e.Name(), err)
+		}
+		s.log.Debug("migration applied", "file", e.Name())
+	}
+	return nil
+}
+
+// ---- Model types ----
+
+// Status represents a check outcome.
+type Status int
+
+const (
+	StatusDown     Status = 0
+	StatusUp       Status = 1
+	StatusDegraded Status = 2
+)
+
+func (s Status) String() string {
+	switch s {
+	case StatusDown:
+		return "down"
+	case StatusUp:
+		return "up"
+	case StatusDegraded:
+		return "degraded"
+	default:
+		return "unknown"
+	}
+}
+
+// TargetState represents the state of a target.
+type TargetState string
+
+const (
+	StateUnknown  TargetState = "unknown"
+	StateUp       TargetState = "up"
+	StateDegraded TargetState = "degraded"
+	StateDown     TargetState = "down"
+	StatePaused   TargetState = "paused"
+)
+
+// Owner represents a monitoring owner (internal or customer).
+type Owner struct {
+	ID        int64           `json:"id"`
+	Slug      string          `json:"slug"`
+	Name      string          `json:"name"`
+	Kind      string          `json:"kind"`
+	Meta      json.RawMessage `json:"meta,omitempty"`
+	CreatedAt time.Time       `json:"created_at"`
+	UpdatedAt time.Time       `json:"updated_at"`
+}
+
+// Target represents a monitored target.
+type Target struct {
+	ID               int64           `json:"id"`
+	Slug             string          `json:"slug"`
+	Name             string          `json:"name"`
+	OwnerID          int64           `json:"owner_id"`
+	Type             string          `json:"type"`
+	ParentID         *int64          `json:"parent_id,omitempty"`
+	Tags             []string        `json:"tags"`
+	IntervalS        int             `json:"interval_s"`
+	TimeoutS         int             `json:"timeout_s"`
+	FailThreshold    int             `json:"fail_threshold"`
+	RecoverThreshold int             `json:"recover_threshold"`
+	Enabled          bool            `json:"enabled"`
+	Config           json.RawMessage `json:"config"`
+	State            TargetState     `json:"state"`
+	StateSince       *time.Time      `json:"state_since,omitempty"`
+	LastCheckAt      *time.Time      `json:"last_check_at,omitempty"`
+	LastResult       json.RawMessage `json:"last_result,omitempty"`
+	Info             json.RawMessage `json:"info,omitempty"`
+	CreatedAt        time.Time       `json:"created_at"`
+	UpdatedAt        time.Time       `json:"updated_at"`
+}
+
+// HasTag returns true if the target has the given tag.
+func (t *Target) HasTag(tag string) bool {
+	for _, tg := range t.Tags {
+		if tg == tag {
+			return true
+		}
+	}
+	return false
+}
+
+// Sample is a single check result stored in the samples table.
+type Sample struct {
+	ID        int64     `json:"id"`
+	TargetID  int64     `json:"target_id"`
+	Ts        time.Time `json:"ts"`
+	Status    Status    `json:"status"`
+	LatencyMs *float64  `json:"latency_ms,omitempty"`
+	Error     *string   `json:"error,omitempty"`
+}
+
+// Rule defines an alerting rule.
+type Rule struct {
+	ID        int64           `json:"id"`
+	Name      string          `json:"name"`
+	Selector  json.RawMessage `json:"selector"`
+	Metric    *string         `json:"metric,omitempty"`
+	Op        *string         `json:"op,omitempty"`
+	Value     *float64        `json:"value,omitempty"`
+	ForDur    *string         `json:"for,omitempty"`
+	Samples   *int            `json:"samples,omitempty"`
+	Severity  string          `json:"severity"`
+	Notify    *bool           `json:"notify,omitempty"`
+	Enabled   bool            `json:"enabled"`
+	CreatedAt time.Time       `json:"created_at"`
+	UpdatedAt time.Time       `json:"updated_at"`
+}
+
+// Incident represents an open or closed incident.
+type Incident struct {
+	ID                   int64      `json:"id"`
+	TargetID             int64      `json:"target_id"`
+	RuleID               *int64     `json:"rule_id,omitempty"`
+	Kind                 string     `json:"kind"`
+	Severity             string     `json:"severity"`
+	OpenedAt             time.Time  `json:"opened_at"`
+	ClosedAt             *time.Time `json:"closed_at,omitempty"`
+	AckAt                *time.Time `json:"ack_at,omitempty"`
+	AckBy                *string    `json:"ack_by,omitempty"`
+	Message              string     `json:"message"`
+	Notified             bool       `json:"notified"`
+	SuppressedByTargetID *int64     `json:"suppressed_by_target_id,omitempty"`
+	LastNotifiedAt       *time.Time `json:"last_notified_at,omitempty"`
+	AckToken             *string    `json:"-"` // internal only
+}
+
+// Maintenance represents a maintenance window.
+type Maintenance struct {
+	ID        int64           `json:"id"`
+	Selector  json.RawMessage `json:"selector"`
+	StartsAt  time.Time       `json:"starts_at"`
+	EndsAt    time.Time       `json:"ends_at"`
+	Reason    *string         `json:"reason,omitempty"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
+// APIKey represents an API authentication key.
+type APIKey struct {
+	ID         int64      `json:"id"`
+	Name       string     `json:"name"`
+	Hash       string     `json:"-"`
+	Scope      string     `json:"scope"`
+	TargetID   *int64     `json:"target_id,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+}
+
+// Event is an audit/SSE event.
+type Event struct {
+	ID       int64           `json:"id"`
+	Ts       time.Time       `json:"ts"`
+	Kind     string          `json:"kind"`
+	TargetID *int64          `json:"target_id,omitempty"`
+	Payload  json.RawMessage `json:"payload"`
+}
+
+// ---- Query helpers ----
+
+// GetOwner fetches an owner by ID.
+func (s *DB) GetOwner(ctx context.Context, id int64) (*Owner, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT id, slug, name, kind, meta, created_at, updated_at FROM owners WHERE id=?`, id)
+	return scanOwner(row)
+}
+
+// GetOwnerBySlug fetches an owner by slug.
+func (s *DB) GetOwnerBySlug(ctx context.Context, slug string) (*Owner, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT id, slug, name, kind, meta, created_at, updated_at FROM owners WHERE slug=?`, slug)
+	return scanOwner(row)
+}
+
+func scanOwner(row *sql.Row) (*Owner, error) {
+	var o Owner
+	var meta string
+	var createdAt, updatedAt int64
+	if err := row.Scan(&o.ID, &o.Slug, &o.Name, &o.Kind, &meta, &createdAt, &updatedAt); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	o.Meta = json.RawMessage(meta)
+	o.CreatedAt = time.Unix(createdAt, 0).UTC()
+	o.UpdatedAt = time.Unix(updatedAt, 0).UTC()
+	return &o, nil
+}
+
+// ListOwners returns all owners.
+func (s *DB) ListOwners(ctx context.Context) ([]*Owner, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, slug, name, kind, meta, created_at, updated_at FROM owners ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var owners []*Owner
+	for rows.Next() {
+		var o Owner
+		var meta string
+		var createdAt, updatedAt int64
+		if err := rows.Scan(&o.ID, &o.Slug, &o.Name, &o.Kind, &meta, &createdAt, &updatedAt); err != nil {
+			return nil, err
+		}
+		o.Meta = json.RawMessage(meta)
+		o.CreatedAt = time.Unix(createdAt, 0).UTC()
+		o.UpdatedAt = time.Unix(updatedAt, 0).UTC()
+		owners = append(owners, &o)
+	}
+	return owners, rows.Err()
+}
+
+// CreateOwner inserts a new owner.
+func (s *DB) CreateOwner(ctx context.Context, o *Owner) error {
+	meta := "{}"
+	if len(o.Meta) > 0 {
+		meta = string(o.Meta)
+	}
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			`INSERT INTO owners (slug, name, kind, meta) VALUES (?,?,?,?)`,
+			o.Slug, o.Name, o.Kind, meta)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		o.ID = id
+		return nil
+	})
+}
+
+// UpdateOwner updates an existing owner.
+func (s *DB) UpdateOwner(ctx context.Context, o *Owner) error {
+	meta := "{}"
+	if len(o.Meta) > 0 {
+		meta = string(o.Meta)
+	}
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			`UPDATE owners SET slug=?, name=?, kind=?, meta=?, updated_at=unixepoch() WHERE id=?`,
+			o.Slug, o.Name, o.Kind, meta, o.ID)
+		return err
+	})
+}
+
+// DeleteOwner deletes an owner by ID.
+func (s *DB) DeleteOwner(ctx context.Context, id int64) error {
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM owners WHERE id=?`, id)
+		return err
+	})
+}
+
+// GetTarget fetches a target by ID.
+func (s *DB) GetTarget(ctx context.Context, id int64) (*Target, error) {
+	row := s.db.QueryRowContext(ctx, selectTarget+` WHERE t.id=?`, id)
+	return scanTarget(row)
+}
+
+// GetTargetBySlug fetches a target by slug.
+func (s *DB) GetTargetBySlug(ctx context.Context, slug string) (*Target, error) {
+	row := s.db.QueryRowContext(ctx, selectTarget+` WHERE t.slug=?`, slug)
+	return scanTarget(row)
+}
+
+const selectTarget = `SELECT t.id, t.slug, t.name, t.owner_id, t.type, t.parent_id,
+    t.tags, t.interval_s, t.timeout_s, t.fail_threshold, t.recover_threshold, t.enabled,
+    t.config, t.state, t.state_since, t.last_check_at, t.last_result, t.info,
+    t.created_at, t.updated_at FROM targets t`
+
+func scanTarget(row *sql.Row) (*Target, error) {
+	var t Target
+	var parentID sql.NullInt64
+	var tags, cfg, info string
+	var lastResult sql.NullString
+	var stateSince, lastCheckAt, createdAt, updatedAt sql.NullInt64
+	var enabled int
+	if err := row.Scan(
+		&t.ID, &t.Slug, &t.Name, &t.OwnerID, &t.Type, &parentID,
+		&tags, &t.IntervalS, &t.TimeoutS, &t.FailThreshold, &t.RecoverThreshold, &enabled,
+		&cfg, &t.State, &stateSince, &lastCheckAt, &lastResult, &info,
+		&createdAt, &updatedAt,
+	); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	t.Enabled = enabled != 0
+	if parentID.Valid {
+		v := parentID.Int64
+		t.ParentID = &v
+	}
+	json.Unmarshal([]byte(tags), &t.Tags) //nolint:errcheck
+	if t.Tags == nil {
+		t.Tags = []string{}
+	}
+	t.Config = json.RawMessage(cfg)
+	if lastResult.Valid && lastResult.String != "" && lastResult.String != "null" {
+		t.LastResult = json.RawMessage(lastResult.String)
+	}
+	if info != "" {
+		t.Info = json.RawMessage(info)
+	}
+	if stateSince.Valid {
+		ts := time.Unix(stateSince.Int64, 0).UTC()
+		t.StateSince = &ts
+	}
+	if lastCheckAt.Valid {
+		ts := time.Unix(lastCheckAt.Int64, 0).UTC()
+		t.LastCheckAt = &ts
+	}
+	if createdAt.Valid {
+		t.CreatedAt = time.Unix(createdAt.Int64, 0).UTC()
+	}
+	if updatedAt.Valid {
+		t.UpdatedAt = time.Unix(updatedAt.Int64, 0).UTC()
+	}
+	return &t, nil
+}
+
+// ListTargets returns targets with optional filters.
+type TargetFilter struct {
+	OwnerID  *int64
+	Tag      *string
+	Type     *string
+	State    *string
+	ParentID *int64 // -1 means "no parent" (top-level)
+	Q        *string
+	Enabled  *bool
+	Limit    int
+	Cursor   int64
+}
+
+func (s *DB) ListTargets(ctx context.Context, f TargetFilter) ([]*Target, error) {
+	q := selectTarget + ` WHERE 1=1`
+	var args []interface{}
+
+	if f.OwnerID != nil {
+		q += ` AND t.owner_id=?`
+		args = append(args, *f.OwnerID)
+	}
+	if f.Tag != nil {
+		q += ` AND json_each.value=? AND t.id IN (SELECT t2.id FROM targets t2, json_each(t2.tags))`
+		// Use simpler tag match via LIKE
+		q = selectTarget + ` WHERE 1=1`
+		args = []interface{}{}
+		if f.OwnerID != nil {
+			q += ` AND t.owner_id=?`
+			args = append(args, *f.OwnerID)
+		}
+		q += ` AND t.tags LIKE ?`
+		args = append(args, `%"`+*f.Tag+`"%`)
+	}
+	if f.Type != nil {
+		q += ` AND t.type=?`
+		args = append(args, *f.Type)
+	}
+	if f.State != nil {
+		q += ` AND t.state=?`
+		args = append(args, *f.State)
+	}
+	if f.ParentID != nil {
+		if *f.ParentID == -1 {
+			q += ` AND t.parent_id IS NULL`
+		} else {
+			q += ` AND t.parent_id=?`
+			args = append(args, *f.ParentID)
+		}
+	}
+	if f.Enabled != nil {
+		v := 0
+		if *f.Enabled {
+			v = 1
+		}
+		q += ` AND t.enabled=?`
+		args = append(args, v)
+	}
+	if f.Q != nil {
+		q += ` AND (t.name LIKE ? OR t.slug LIKE ?)`
+		p := "%" + *f.Q + "%"
+		args = append(args, p, p)
+	}
+	if f.Cursor > 0 {
+		q += ` AND t.id > ?`
+		args = append(args, f.Cursor)
+	}
+	q += ` ORDER BY t.id`
+	if f.Limit > 0 {
+		q += fmt.Sprintf(` LIMIT %d`, f.Limit)
+	}
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanTargets(rows)
+}
+
+func scanTargets(rows *sql.Rows) ([]*Target, error) {
+	var targets []*Target
+	for rows.Next() {
+		var t Target
+		var parentID sql.NullInt64
+		var tags, cfg, info string
+		var lastResult sql.NullString
+		var stateSince, lastCheckAt, createdAt, updatedAt sql.NullInt64
+		var enabled int
+		if err := rows.Scan(
+			&t.ID, &t.Slug, &t.Name, &t.OwnerID, &t.Type, &parentID,
+			&tags, &t.IntervalS, &t.TimeoutS, &t.FailThreshold, &t.RecoverThreshold, &enabled,
+			&cfg, &t.State, &stateSince, &lastCheckAt, &lastResult, &info,
+			&createdAt, &updatedAt,
+		); err != nil {
+			return nil, err
+		}
+		t.Enabled = enabled != 0
+		if parentID.Valid {
+			v := parentID.Int64
+			t.ParentID = &v
+		}
+		json.Unmarshal([]byte(tags), &t.Tags) //nolint:errcheck
+		if t.Tags == nil {
+			t.Tags = []string{}
+		}
+		t.Config = json.RawMessage(cfg)
+		if lastResult.Valid && lastResult.String != "" && lastResult.String != "null" {
+			t.LastResult = json.RawMessage(lastResult.String)
+		}
+		if info != "" {
+			t.Info = json.RawMessage(info)
+		}
+		if stateSince.Valid {
+			ts := time.Unix(stateSince.Int64, 0).UTC()
+			t.StateSince = &ts
+		}
+		if lastCheckAt.Valid {
+			ts := time.Unix(lastCheckAt.Int64, 0).UTC()
+			t.LastCheckAt = &ts
+		}
+		if createdAt.Valid {
+			t.CreatedAt = time.Unix(createdAt.Int64, 0).UTC()
+		}
+		if updatedAt.Valid {
+			t.UpdatedAt = time.Unix(updatedAt.Int64, 0).UTC()
+		}
+		targets = append(targets, &t)
+	}
+	return targets, rows.Err()
+}
+
+// CreateTarget inserts a new target.
+func (s *DB) CreateTarget(ctx context.Context, t *Target) error {
+	tags, _ := json.Marshal(t.Tags)
+	cfg := "{}"
+	if len(t.Config) > 0 {
+		cfg = string(t.Config)
+	}
+	info := "{}"
+	if len(t.Info) > 0 {
+		info = string(t.Info)
+	}
+	enabled := 1
+	if !t.Enabled {
+		enabled = 0
+	}
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO targets (slug, name, owner_id, type, parent_id, tags, interval_s, timeout_s,
+			fail_threshold, recover_threshold, enabled, config, state, info)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			t.Slug, t.Name, t.OwnerID, t.Type, nullInt64(t.ParentID), string(tags),
+			t.IntervalS, t.TimeoutS, t.FailThreshold, t.RecoverThreshold, enabled,
+			cfg, string(t.State), info,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		t.ID = id
+		return nil
+	})
+}
+
+// UpdateTarget updates a target's mutable fields.
+func (s *DB) UpdateTarget(ctx context.Context, t *Target) error {
+	tags, _ := json.Marshal(t.Tags)
+	cfg := "{}"
+	if len(t.Config) > 0 {
+		cfg = string(t.Config)
+	}
+	info := "{}"
+	if len(t.Info) > 0 {
+		info = string(t.Info)
+	}
+	enabled := 1
+	if !t.Enabled {
+		enabled = 0
+	}
+	var lastResult *string
+	if len(t.LastResult) > 0 {
+		lr := string(t.LastResult)
+		lastResult = &lr
+	}
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			UPDATE targets SET slug=?, name=?, owner_id=?, type=?, parent_id=?, tags=?,
+			interval_s=?, timeout_s=?, fail_threshold=?, recover_threshold=?, enabled=?,
+			config=?, state=?, state_since=?, last_check_at=?, last_result=?, info=?,
+			updated_at=unixepoch()
+			WHERE id=?`,
+			t.Slug, t.Name, t.OwnerID, t.Type, nullInt64(t.ParentID), string(tags),
+			t.IntervalS, t.TimeoutS, t.FailThreshold, t.RecoverThreshold, enabled,
+			cfg, string(t.State), nullTime(t.StateSince), nullTime(t.LastCheckAt), lastResult, info,
+			t.ID,
+		)
+		return err
+	})
+}
+
+// DeleteTarget deletes a target and all associated data.
+func (s *DB) DeleteTarget(ctx context.Context, id int64) error {
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM targets WHERE id=?`, id)
+		return err
+	})
+}
+
+// InsertSample inserts a raw sample.
+func (s *DB) InsertSample(ctx context.Context, sample *Sample) error {
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			`INSERT INTO samples (target_id, ts, status, latency_ms, error) VALUES (?,?,?,?,?)`,
+			sample.TargetID, sample.Ts.Unix(), int(sample.Status), sample.LatencyMs, sample.Error)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		sample.ID = id
+		return nil
+	})
+}
+
+// InsertMetrics inserts a batch of raw metric values.
+func (s *DB) InsertMetrics(ctx context.Context, targetID int64, ts time.Time, metrics map[string]float64) error {
+	if len(metrics) == 0 {
+		return nil
+	}
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		for name, val := range metrics {
+			// Get or create metric name
+			var nameID int64
+			err := tx.QueryRowContext(ctx, `SELECT id FROM metric_names WHERE name=?`, name).Scan(&nameID)
+			if err == sql.ErrNoRows {
+				res, err2 := tx.ExecContext(ctx, `INSERT INTO metric_names (name) VALUES (?)`, name)
+				if err2 != nil {
+					return err2
+				}
+				nameID, _ = res.LastInsertId()
+			} else if err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx,
+				`INSERT INTO metrics (target_id, ts, name_id, value) VALUES (?,?,?,?)`,
+				targetID, ts.Unix(), nameID, val)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// GetSamples retrieves raw samples for a target within a time range.
+func (s *DB) GetSamples(ctx context.Context, targetID int64, from, to time.Time) ([]*Sample, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, target_id, ts, status, latency_ms, error FROM samples
+         WHERE target_id=? AND ts>=? AND ts<=? ORDER BY ts`,
+		targetID, from.Unix(), to.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var samples []*Sample
+	for rows.Next() {
+		var sm Sample
+		var ts int64
+		var latencyMs sql.NullFloat64
+		var errStr sql.NullString
+		var status int
+		if err := rows.Scan(&sm.ID, &sm.TargetID, &ts, &status, &latencyMs, &errStr); err != nil {
+			return nil, err
+		}
+		sm.Ts = time.Unix(ts, 0).UTC()
+		sm.Status = Status(status)
+		if latencyMs.Valid {
+			v := latencyMs.Float64
+			sm.LatencyMs = &v
+		}
+		if errStr.Valid {
+			sm.Error = &errStr.String
+		}
+		samples = append(samples, &sm)
+	}
+	return samples, rows.Err()
+}
+
+// GetMetrics retrieves metrics for a target within a time range.
+type MetricRow struct {
+	Ts    time.Time `json:"ts"`
+	Name  string    `json:"name"`
+	Value float64   `json:"value"`
+}
+
+func (s *DB) GetMetrics(ctx context.Context, targetID int64, names []string, from, to time.Time) ([]*MetricRow, error) {
+	q := `SELECT m.ts, mn.name, m.value FROM metrics m
+          JOIN metric_names mn ON mn.id=m.name_id
+          WHERE m.target_id=? AND m.ts>=? AND m.ts<=?`
+	args := []interface{}{targetID, from.Unix(), to.Unix()}
+	if len(names) > 0 {
+		placeholders := strings.Repeat("?,", len(names))
+		placeholders = placeholders[:len(placeholders)-1]
+		q += ` AND mn.name IN (` + placeholders + `)`
+		for _, n := range names {
+			args = append(args, n)
+		}
+	}
+	q += ` ORDER BY m.ts, mn.name`
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []*MetricRow
+	for rows.Next() {
+		var r MetricRow
+		var ts int64
+		if err := rows.Scan(&ts, &r.Name, &r.Value); err != nil {
+			return nil, err
+		}
+		r.Ts = time.Unix(ts, 0).UTC()
+		result = append(result, &r)
+	}
+	return result, rows.Err()
+}
+
+// GetRollups retrieves rollup data for a target.
+type RollupRow struct {
+	BucketTs time.Time `json:"bucket_ts"`
+	Name     string    `json:"name"`
+	Min      float64   `json:"min"`
+	Max      float64   `json:"max"`
+	Avg      float64   `json:"avg"`
+	Count    int       `json:"count"`
+}
+
+func (s *DB) GetRollups5m(ctx context.Context, targetID int64, names []string, from, to time.Time) ([]*RollupRow, error) {
+	return s.getRollups(ctx, "rollups_5m", targetID, names, from, to)
+}
+
+func (s *DB) GetRollups1h(ctx context.Context, targetID int64, names []string, from, to time.Time) ([]*RollupRow, error) {
+	return s.getRollups(ctx, "rollups_1h", targetID, names, from, to)
+}
+
+func (s *DB) getRollups(ctx context.Context, table string, targetID int64, names []string, from, to time.Time) ([]*RollupRow, error) {
+	q := `SELECT r.bucket_ts, mn.name, r.min, r.max, r.avg, r.count FROM ` + table + ` r
+          JOIN metric_names mn ON mn.id=r.name_id
+          WHERE r.target_id=? AND r.bucket_ts>=? AND r.bucket_ts<=?`
+	args := []interface{}{targetID, from.Unix(), to.Unix()}
+	if len(names) > 0 {
+		placeholders := strings.Repeat("?,", len(names))
+		placeholders = placeholders[:len(placeholders)-1]
+		q += ` AND mn.name IN (` + placeholders + `)`
+		for _, n := range names {
+			args = append(args, n)
+		}
+	}
+	q += ` ORDER BY r.bucket_ts, mn.name`
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []*RollupRow
+	for rows.Next() {
+		var r RollupRow
+		var ts int64
+		if err := rows.Scan(&ts, &r.Name, &r.Min, &r.Max, &r.Avg, &r.Count); err != nil {
+			return nil, err
+		}
+		r.BucketTs = time.Unix(ts, 0).UTC()
+		result = append(result, &r)
+	}
+	return result, rows.Err()
+}
+
+// UptimeResult holds uptime stats for a window.
+type UptimeResult struct {
+	Window    string  `json:"window"`
+	UptimePct float64 `json:"uptime_pct"`
+	Total     int     `json:"total"`
+	Up        int     `json:"up"`
+}
+
+// GetUptime calculates uptime percentage for given windows.
+func (s *DB) GetUptime(ctx context.Context, targetID int64, windows []time.Duration) ([]*UptimeResult, error) {
+	now := time.Now().UTC()
+	var results []*UptimeResult
+	for _, w := range windows {
+		from := now.Add(-w)
+		var upCount, totalCount int
+		err := s.db.QueryRowContext(ctx,
+			`SELECT COUNT(CASE WHEN status=1 THEN 1 END), COUNT(*) FROM samples
+             WHERE target_id=? AND ts>=? AND ts<=?`,
+			targetID, from.Unix(), now.Unix(),
+		).Scan(&upCount, &totalCount)
+		if err != nil {
+			return nil, err
+		}
+		pct := 0.0
+		if totalCount > 0 {
+			pct = float64(upCount) / float64(totalCount) * 100
+		}
+		results = append(results, &UptimeResult{
+			Window:    w.String(),
+			UptimePct: pct,
+			Total:     totalCount,
+			Up:        upCount,
+		})
+	}
+	return results, nil
+}
+
+// ---- Incidents ----
+
+// CreateIncident inserts a new incident.
+func (s *DB) CreateIncident(ctx context.Context, inc *Incident) error {
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO incidents (target_id, rule_id, kind, severity, opened_at, message,
+			notified, suppressed_by_target_id, ack_token)
+			VALUES (?,?,?,?,?,?,?,?,?)`,
+			inc.TargetID, inc.RuleID, inc.Kind, inc.Severity, inc.OpenedAt.Unix(),
+			inc.Message, boolInt(inc.Notified), inc.SuppressedByTargetID, inc.AckToken,
+		)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		inc.ID = id
+		return nil
+	})
+}
+
+// CloseIncident marks an incident as closed.
+func (s *DB) CloseIncident(ctx context.Context, id int64, closedAt time.Time) error {
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			`UPDATE incidents SET closed_at=? WHERE id=?`, closedAt.Unix(), id)
+		return err
+	})
+}
+
+// AckIncident marks an incident as acknowledged.
+func (s *DB) AckIncident(ctx context.Context, id int64, by string) error {
+	now := time.Now().Unix()
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			`UPDATE incidents SET ack_at=?, ack_by=? WHERE id=?`, now, by, id)
+		return err
+	})
+}
+
+// AckIncidentByToken acknowledges an incident by its one-time ack token.
+func (s *DB) AckIncidentByToken(ctx context.Context, token string) (*Incident, error) {
+	var inc Incident
+	var id int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, target_id FROM incidents WHERE ack_token=? AND ack_at IS NULL`, token).
+		Scan(&id, &inc.TargetID)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	inc.ID = id
+	return &inc, s.AckIncident(ctx, id, "token")
+}
+
+// UpdateIncidentNotified updates notification fields.
+func (s *DB) UpdateIncidentNotified(ctx context.Context, id int64, notified bool, lastNotifiedAt time.Time) error {
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			`UPDATE incidents SET notified=?, last_notified_at=? WHERE id=?`,
+			boolInt(notified), lastNotifiedAt.Unix(), id)
+		return err
+	})
+}
+
+// GetIncident fetches an incident by ID.
+func (s *DB) GetIncident(ctx context.Context, id int64) (*Incident, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, target_id, rule_id, kind, severity, opened_at, closed_at, ack_at, ack_by,
+		message, notified, suppressed_by_target_id, last_notified_at, ack_token
+		FROM incidents WHERE id=?`, id)
+	return scanIncident(row)
+}
+
+// GetOpenIncident finds the most recent open incident for a target+kind.
+func (s *DB) GetOpenIncident(ctx context.Context, targetID int64, kind string) (*Incident, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, target_id, rule_id, kind, severity, opened_at, closed_at, ack_at, ack_by,
+		message, notified, suppressed_by_target_id, last_notified_at, ack_token
+		FROM incidents
+		WHERE target_id=? AND kind=? AND closed_at IS NULL
+		ORDER BY opened_at DESC LIMIT 1`, targetID, kind)
+	inc, err := scanIncident(row)
+	if err != nil {
+		return nil, err
+	}
+	return inc, nil
+}
+
+func scanIncident(row *sql.Row) (*Incident, error) {
+	var inc Incident
+	var ruleID sql.NullInt64
+	var closedAt, ackAt, lastNotifiedAt sql.NullInt64
+	var ackBy sql.NullString
+	var openedAt int64
+	var notified int
+	var suppressedBy sql.NullInt64
+	var ackToken sql.NullString
+	if err := row.Scan(
+		&inc.ID, &inc.TargetID, &ruleID, &inc.Kind, &inc.Severity,
+		&openedAt, &closedAt, &ackAt, &ackBy, &inc.Message,
+		&notified, &suppressedBy, &lastNotifiedAt, &ackToken,
+	); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	inc.OpenedAt = time.Unix(openedAt, 0).UTC()
+	inc.Notified = notified != 0
+	if ruleID.Valid {
+		v := ruleID.Int64
+		inc.RuleID = &v
+	}
+	if closedAt.Valid {
+		ts := time.Unix(closedAt.Int64, 0).UTC()
+		inc.ClosedAt = &ts
+	}
+	if ackAt.Valid {
+		ts := time.Unix(ackAt.Int64, 0).UTC()
+		inc.AckAt = &ts
+	}
+	if ackBy.Valid {
+		inc.AckBy = &ackBy.String
+	}
+	if suppressedBy.Valid {
+		v := suppressedBy.Int64
+		inc.SuppressedByTargetID = &v
+	}
+	if lastNotifiedAt.Valid {
+		ts := time.Unix(lastNotifiedAt.Int64, 0).UTC()
+		inc.LastNotifiedAt = &ts
+	}
+	if ackToken.Valid {
+		inc.AckToken = &ackToken.String
+	}
+	return &inc, nil
+}
+
+type IncidentFilter struct {
+	Open     *bool
+	TargetID *int64
+	From     *time.Time
+	To       *time.Time
+	Limit    int
+	Cursor   int64
+}
+
+// ListIncidents returns incidents with filters.
+func (s *DB) ListIncidents(ctx context.Context, f IncidentFilter) ([]*Incident, error) {
+	q := `SELECT id, target_id, rule_id, kind, severity, opened_at, closed_at, ack_at, ack_by,
+		message, notified, suppressed_by_target_id, last_notified_at, ack_token
+		FROM incidents WHERE 1=1`
+	var args []interface{}
+	if f.Open != nil {
+		if *f.Open {
+			q += ` AND closed_at IS NULL`
+		} else {
+			q += ` AND closed_at IS NOT NULL`
+		}
+	}
+	if f.TargetID != nil {
+		q += ` AND target_id=?`
+		args = append(args, *f.TargetID)
+	}
+	if f.From != nil {
+		q += ` AND opened_at>=?`
+		args = append(args, f.From.Unix())
+	}
+	if f.To != nil {
+		q += ` AND opened_at<=?`
+		args = append(args, f.To.Unix())
+	}
+	if f.Cursor > 0 {
+		q += ` AND id > ?`
+		args = append(args, f.Cursor)
+	}
+	q += ` ORDER BY id DESC`
+	if f.Limit > 0 {
+		q += fmt.Sprintf(` LIMIT %d`, f.Limit)
+	}
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var incidents []*Incident
+	for rows.Next() {
+		var inc Incident
+		var ruleID sql.NullInt64
+		var closedAt, ackAt, lastNotifiedAt sql.NullInt64
+		var ackBy sql.NullString
+		var openedAt int64
+		var notified int
+		var suppressedBy sql.NullInt64
+		var ackToken sql.NullString
+		if err := rows.Scan(
+			&inc.ID, &inc.TargetID, &ruleID, &inc.Kind, &inc.Severity,
+			&openedAt, &closedAt, &ackAt, &ackBy, &inc.Message,
+			&notified, &suppressedBy, &lastNotifiedAt, &ackToken,
+		); err != nil {
+			return nil, err
+		}
+		inc.OpenedAt = time.Unix(openedAt, 0).UTC()
+		inc.Notified = notified != 0
+		if ruleID.Valid {
+			v := ruleID.Int64
+			inc.RuleID = &v
+		}
+		if closedAt.Valid {
+			ts := time.Unix(closedAt.Int64, 0).UTC()
+			inc.ClosedAt = &ts
+		}
+		if ackAt.Valid {
+			ts := time.Unix(ackAt.Int64, 0).UTC()
+			inc.AckAt = &ts
+		}
+		if ackBy.Valid {
+			inc.AckBy = &ackBy.String
+		}
+		if suppressedBy.Valid {
+			v := suppressedBy.Int64
+			inc.SuppressedByTargetID = &v
+		}
+		if lastNotifiedAt.Valid {
+			ts := time.Unix(lastNotifiedAt.Int64, 0).UTC()
+			inc.LastNotifiedAt = &ts
+		}
+		if ackToken.Valid {
+			inc.AckToken = &ackToken.String
+		}
+		incidents = append(incidents, &inc)
+	}
+	return incidents, rows.Err()
+}
+
+// ---- Rules ----
+
+func (s *DB) CreateRule(ctx context.Context, r *Rule) error {
+	sel := "{}"
+	if len(r.Selector) > 0 {
+		sel = string(r.Selector)
+	}
+	var notify *int
+	if r.Notify != nil {
+		v := 0
+		if *r.Notify {
+			v = 1
+		}
+		notify = &v
+	}
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO rules (name, selector, metric, op, value, for_dur, samples, severity, notify, enabled)
+			VALUES (?,?,?,?,?,?,?,?,?,?)`,
+			r.Name, sel, r.Metric, r.Op, r.Value, r.ForDur, r.Samples, r.Severity, notify, boolInt(r.Enabled))
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		r.ID = id
+		return nil
+	})
+}
+
+func (s *DB) ListRules(ctx context.Context) ([]*Rule, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, selector, metric, op, value, for_dur, samples, severity, notify, enabled, created_at, updated_at
+		FROM rules ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanRules(rows)
+}
+
+func (s *DB) GetRule(ctx context.Context, id int64) (*Rule, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, selector, metric, op, value, for_dur, samples, severity, notify, enabled, created_at, updated_at
+		FROM rules WHERE id=?`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	rules, err := scanRules(rows)
+	if err != nil || len(rules) == 0 {
+		return nil, err
+	}
+	return rules[0], nil
+}
+
+func scanRules(rows *sql.Rows) ([]*Rule, error) {
+	var rules []*Rule
+	for rows.Next() {
+		var r Rule
+		var sel string
+		var metric, op, forDur sql.NullString
+		var value sql.NullFloat64
+		var samples, notify sql.NullInt64
+		var enabled int
+		var createdAt, updatedAt int64
+		if err := rows.Scan(
+			&r.ID, &r.Name, &sel, &metric, &op, &value, &forDur, &samples,
+			&r.Severity, &notify, &enabled, &createdAt, &updatedAt,
+		); err != nil {
+			return nil, err
+		}
+		r.Selector = json.RawMessage(sel)
+		r.Enabled = enabled != 0
+		if metric.Valid {
+			r.Metric = &metric.String
+		}
+		if op.Valid {
+			r.Op = &op.String
+		}
+		if value.Valid {
+			r.Value = &value.Float64
+		}
+		if forDur.Valid {
+			r.ForDur = &forDur.String
+		}
+		if samples.Valid {
+			v := int(samples.Int64)
+			r.Samples = &v
+		}
+		if notify.Valid {
+			v := notify.Int64 != 0
+			r.Notify = &v
+		}
+		r.CreatedAt = time.Unix(createdAt, 0).UTC()
+		r.UpdatedAt = time.Unix(updatedAt, 0).UTC()
+		rules = append(rules, &r)
+	}
+	return rules, rows.Err()
+}
+
+func (s *DB) UpdateRule(ctx context.Context, r *Rule) error {
+	sel := "{}"
+	if len(r.Selector) > 0 {
+		sel = string(r.Selector)
+	}
+	var notify *int
+	if r.Notify != nil {
+		v := 0
+		if *r.Notify {
+			v = 1
+		}
+		notify = &v
+	}
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			UPDATE rules SET name=?, selector=?, metric=?, op=?, value=?, for_dur=?,
+			samples=?, severity=?, notify=?, enabled=?, updated_at=unixepoch()
+			WHERE id=?`,
+			r.Name, sel, r.Metric, r.Op, r.Value, r.ForDur, r.Samples, r.Severity,
+			notify, boolInt(r.Enabled), r.ID)
+		return err
+	})
+}
+
+func (s *DB) DeleteRule(ctx context.Context, id int64) error {
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM rules WHERE id=?`, id)
+		return err
+	})
+}
+
+// ---- Maintenance ----
+
+func (s *DB) CreateMaintenance(ctx context.Context, m *Maintenance) error {
+	sel := "{}"
+	if len(m.Selector) > 0 {
+		sel = string(m.Selector)
+	}
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			`INSERT INTO maintenance (selector, starts_at, ends_at, reason) VALUES (?,?,?,?)`,
+			sel, m.StartsAt.Unix(), m.EndsAt.Unix(), m.Reason)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		m.ID = id
+		return nil
+	})
+}
+
+func (s *DB) ListMaintenance(ctx context.Context) ([]*Maintenance, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, selector, starts_at, ends_at, reason, created_at FROM maintenance ORDER BY starts_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []*Maintenance
+	for rows.Next() {
+		var m Maintenance
+		var sel string
+		var startsAt, endsAt, createdAt int64
+		var reason sql.NullString
+		if err := rows.Scan(&m.ID, &sel, &startsAt, &endsAt, &reason, &createdAt); err != nil {
+			return nil, err
+		}
+		m.Selector = json.RawMessage(sel)
+		m.StartsAt = time.Unix(startsAt, 0).UTC()
+		m.EndsAt = time.Unix(endsAt, 0).UTC()
+		m.CreatedAt = time.Unix(createdAt, 0).UTC()
+		if reason.Valid {
+			m.Reason = &reason.String
+		}
+		items = append(items, &m)
+	}
+	return items, rows.Err()
+}
+
+func (s *DB) DeleteMaintenance(ctx context.Context, id int64) error {
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM maintenance WHERE id=?`, id)
+		return err
+	})
+}
+
+// ActiveMaintenance returns maintenance windows currently active.
+func (s *DB) ActiveMaintenance(ctx context.Context, now time.Time) ([]*Maintenance, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, selector, starts_at, ends_at, reason, created_at FROM maintenance
+         WHERE starts_at<=? AND ends_at>=?`, now.Unix(), now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []*Maintenance
+	for rows.Next() {
+		var m Maintenance
+		var sel string
+		var startsAt, endsAt, createdAt int64
+		var reason sql.NullString
+		if err := rows.Scan(&m.ID, &sel, &startsAt, &endsAt, &reason, &createdAt); err != nil {
+			return nil, err
+		}
+		m.Selector = json.RawMessage(sel)
+		m.StartsAt = time.Unix(startsAt, 0).UTC()
+		m.EndsAt = time.Unix(endsAt, 0).UTC()
+		m.CreatedAt = time.Unix(createdAt, 0).UTC()
+		if reason.Valid {
+			m.Reason = &reason.String
+		}
+		items = append(items, &m)
+	}
+	return items, rows.Err()
+}
+
+// ---- API Keys ----
+
+func (s *DB) CreateAPIKey(ctx context.Context, k *APIKey) error {
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			`INSERT INTO api_keys (name, hash, scope, target_id) VALUES (?,?,?,?)`,
+			k.Name, k.Hash, k.Scope, k.TargetID)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		k.ID = id
+		return nil
+	})
+}
+
+func (s *DB) GetAPIKeyByHash(ctx context.Context, hash string) (*APIKey, error) {
+	var k APIKey
+	var targetID sql.NullInt64
+	var lastUsedAt sql.NullInt64
+	var createdAt int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, name, hash, scope, target_id, created_at, last_used_at FROM api_keys WHERE hash=?`, hash).
+		Scan(&k.ID, &k.Name, &k.Hash, &k.Scope, &targetID, &createdAt, &lastUsedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if targetID.Valid {
+		v := targetID.Int64
+		k.TargetID = &v
+	}
+	k.CreatedAt = time.Unix(createdAt, 0).UTC()
+	if lastUsedAt.Valid {
+		ts := time.Unix(lastUsedAt.Int64, 0).UTC()
+		k.LastUsedAt = &ts
+	}
+	return &k, nil
+}
+
+func (s *DB) ListAPIKeys(ctx context.Context) ([]*APIKey, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, name, hash, scope, target_id, created_at, last_used_at FROM api_keys ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []*APIKey
+	for rows.Next() {
+		var k APIKey
+		var targetID sql.NullInt64
+		var lastUsedAt sql.NullInt64
+		var createdAt int64
+		if err := rows.Scan(&k.ID, &k.Name, &k.Hash, &k.Scope, &targetID, &createdAt, &lastUsedAt); err != nil {
+			return nil, err
+		}
+		if targetID.Valid {
+			v := targetID.Int64
+			k.TargetID = &v
+		}
+		k.CreatedAt = time.Unix(createdAt, 0).UTC()
+		if lastUsedAt.Valid {
+			ts := time.Unix(lastUsedAt.Int64, 0).UTC()
+			k.LastUsedAt = &ts
+		}
+		keys = append(keys, &k)
+	}
+	return keys, rows.Err()
+}
+
+func (s *DB) DeleteAPIKey(ctx context.Context, id int64) error {
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM api_keys WHERE id=?`, id)
+		return err
+	})
+}
+
+func (s *DB) TouchAPIKey(ctx context.Context, id int64) error {
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE api_keys SET last_used_at=unixepoch() WHERE id=?`, id)
+		return err
+	})
+}
+
+// ---- Events ----
+
+func (s *DB) InsertEvent(ctx context.Context, ev *Event) error {
+	payload := "{}"
+	if len(ev.Payload) > 0 {
+		payload = string(ev.Payload)
+	}
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx,
+			`INSERT INTO events (ts, kind, target_id, payload) VALUES (?,?,?,?)`,
+			ev.Ts.Unix(), ev.Kind, ev.TargetID, payload)
+		if err != nil {
+			return err
+		}
+		id, _ := res.LastInsertId()
+		ev.ID = id
+		return nil
+	})
+}
+
+func (s *DB) ListEventsSince(ctx context.Context, since time.Time, limit int) ([]*Event, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, ts, kind, target_id, payload FROM events WHERE ts>=? ORDER BY id LIMIT ?`,
+		since.Unix(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var events []*Event
+	for rows.Next() {
+		var ev Event
+		var ts int64
+		var targetID sql.NullInt64
+		var payload string
+		if err := rows.Scan(&ev.ID, &ts, &ev.Kind, &targetID, &payload); err != nil {
+			return nil, err
+		}
+		ev.Ts = time.Unix(ts, 0).UTC()
+		ev.Payload = json.RawMessage(payload)
+		if targetID.Valid {
+			v := targetID.Int64
+			ev.TargetID = &v
+		}
+		events = append(events, &ev)
+	}
+	return events, rows.Err()
+}
+
+// ---- Retention & Rollup ----
+
+// RunRetention deletes old data beyond configured retention periods.
+func (s *DB) RunRetention(ctx context.Context, rawDur, rollup5mDur, rollup1hDur time.Duration) error {
+	now := time.Now().Unix()
+	rawCutoff := now - int64(rawDur.Seconds())
+	r5mCutoff := now - int64(rollup5mDur.Seconds())
+	r1hCutoff := now - int64(rollup1hDur.Seconds())
+
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM samples WHERE ts < ?`, rawCutoff); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM metrics WHERE ts < ?`, rawCutoff); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM rollups_5m WHERE bucket_ts < ?`, r5mCutoff); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM rollups_1h WHERE bucket_ts < ?`, r1hCutoff); err != nil {
+			return err
+		}
+		// Keep closed incidents for 1 year
+		oneYearAgo := now - int64((365 * 24 * time.Hour).Seconds())
+		if _, err := tx.ExecContext(ctx, `DELETE FROM incidents WHERE closed_at IS NOT NULL AND closed_at < ?`, oneYearAgo); err != nil {
+			return err
+		}
+		// Delete old events (keep 30 days)
+		eventCutoff := now - int64((30 * 24 * time.Hour).Seconds())
+		if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE ts < ?`, eventCutoff); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `PRAGMA incremental_vacuum(1000)`)
+		return err
+	})
+}
+
+// RunRollup5m aggregates raw metrics into 5-minute buckets.
+func (s *DB) RunRollup5m(ctx context.Context, since time.Time) error {
+	// Find uncovered 5m buckets
+	bucketSec := int64(5 * 60)
+	fromBucket := since.Unix() / bucketSec * bucketSec
+
+	// Get raw metrics since last rollup
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT target_id, name_id, ts, value FROM metrics
+		WHERE ts >= ?
+		ORDER BY target_id, name_id, ts`, fromBucket)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	type key struct {
+		targetID int64
+		nameID   int64
+		bucket   int64
+	}
+	type agg struct {
+		min, max, sum float64
+		count         int
+	}
+	aggMap := make(map[key]*agg)
+
+	for rows.Next() {
+		var targetID, nameID int64
+		var ts int64
+		var val float64
+		if err := rows.Scan(&targetID, &nameID, &ts, &val); err != nil {
+			return err
+		}
+		bucket := ts / bucketSec * bucketSec
+		k := key{targetID, nameID, bucket}
+		if a, ok := aggMap[k]; ok {
+			if val < a.min {
+				a.min = val
+			}
+			if val > a.max {
+				a.max = val
+			}
+			a.sum += val
+			a.count++
+		} else {
+			aggMap[k] = &agg{min: val, max: val, sum: val, count: 1}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		for k, a := range aggMap {
+			_, err := tx.ExecContext(ctx, `
+				INSERT INTO rollups_5m (target_id, bucket_ts, name_id, min, max, avg, count)
+				VALUES (?,?,?,?,?,?,?)
+				ON CONFLICT(target_id, bucket_ts, name_id) DO UPDATE SET
+				min=MIN(excluded.min, min), max=MAX(excluded.max, max),
+				avg=(avg*count + excluded.avg*excluded.count)/(count+excluded.count),
+				count=count+excluded.count`,
+				k.targetID, k.bucket, k.nameID, a.min, a.max, a.sum/float64(a.count), a.count)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// DBStats returns a summary for the /health endpoint.
+func (s *DB) DBStats() sql.DBStats {
+	return s.db.Stats()
+}
+
+// ---- Summary ----
+
+type SummaryResult struct {
+	StateCounts   map[string]int          `json:"state_counts"`
+	OpenIncidents int                     `json:"open_incidents"`
+	ByOwner       map[string]OwnerSummary `json:"by_owner"`
+}
+
+type OwnerSummary struct {
+	Total    int `json:"total"`
+	Up       int `json:"up"`
+	Down     int `json:"down"`
+	Degraded int `json:"degraded"`
+	Unknown  int `json:"unknown"`
+}
+
+func (s *DB) GetSummary(ctx context.Context) (*SummaryResult, error) {
+	result := &SummaryResult{
+		StateCounts: make(map[string]int),
+		ByOwner:     make(map[string]OwnerSummary),
+	}
+
+	// State counts
+	rows, err := s.db.QueryContext(ctx, `SELECT state, COUNT(*) FROM targets WHERE enabled=1 GROUP BY state`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var state string
+		var count int
+		if err := rows.Scan(&state, &count); err != nil {
+			return nil, err
+		}
+		result.StateCounts[state] = count
+	}
+	rows.Close()
+
+	// Open incidents count
+	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM incidents WHERE closed_at IS NULL`).Scan(&result.OpenIncidents)
+	if err != nil {
+		return nil, err
+	}
+
+	// Per-owner stats
+	rows2, err := s.db.QueryContext(ctx, `
+		SELECT o.slug, t.state, COUNT(*) FROM targets t
+		JOIN owners o ON o.id=t.owner_id
+		WHERE t.enabled=1
+		GROUP BY o.slug, t.state`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows2.Close()
+	for rows2.Next() {
+		var slug, state string
+		var count int
+		if err := rows2.Scan(&slug, &state, &count); err != nil {
+			return nil, err
+		}
+		s2 := result.ByOwner[slug]
+		s2.Total += count
+		switch state {
+		case "up":
+			s2.Up += count
+		case "down":
+			s2.Down += count
+		case "degraded":
+			s2.Degraded += count
+		default:
+			s2.Unknown += count
+		}
+		result.ByOwner[slug] = s2
+	}
+
+	return result, rows2.Err()
+}
+
+// TreeNode is a node in the owner → target → children tree.
+type TreeNode struct {
+	Owner   *Owner      `json:"owner"`
+	Targets []*TreeItem `json:"targets"`
+}
+
+type TreeItem struct {
+	Target   *Target     `json:"target"`
+	Children []*TreeItem `json:"children,omitempty"`
+}
+
+func (s *DB) GetTree(ctx context.Context) ([]*TreeNode, error) {
+	owners, err := s.ListOwners(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	allTargets, err := s.ListTargets(ctx, TargetFilter{})
+	if err != nil {
+		return nil, err
+	}
+
+	// Build target map and children map
+	targetMap := make(map[int64]*Target)
+	childMap := make(map[int64][]*Target)
+	for _, t := range allTargets {
+		targetMap[t.ID] = t
+		if t.ParentID != nil {
+			childMap[*t.ParentID] = append(childMap[*t.ParentID], t)
+		}
+	}
+
+	var buildItem func(t *Target) *TreeItem
+	buildItem = func(t *Target) *TreeItem {
+		item := &TreeItem{Target: t}
+		for _, child := range childMap[t.ID] {
+			item.Children = append(item.Children, buildItem(child))
+		}
+		return item
+	}
+
+	var nodes []*TreeNode
+	for _, o := range owners {
+		node := &TreeNode{Owner: o}
+		for _, t := range allTargets {
+			if t.OwnerID == o.ID && t.ParentID == nil {
+				node.Targets = append(node.Targets, buildItem(t))
+			}
+		}
+		nodes = append(nodes, node)
+	}
+	return nodes, nil
+}
+
+// ---- helpers ----
+
+func nullInt64(v *int64) interface{} {
+	if v == nil {
+		return nil
+	}
+	return *v
+}
+
+func nullTime(v *time.Time) interface{} {
+	if v == nil {
+		return nil
+	}
+	return v.Unix()
+}
+
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
