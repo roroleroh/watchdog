@@ -1,0 +1,13 @@
+[Unit]
+Description=Pull and restart watchdog-dashboard Docker image
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/srv/watchdog-dashboard/update.sh
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=watchdog-dashboard-update
+# Run as root so docker commands work without sudo
+User=root

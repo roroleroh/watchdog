@@ -1,0 +1,41 @@
+{
+	"name": "watchdog-dashboard",
+	"version": "0.0.1",
+	"private": true,
+	"scripts": {
+		"dev": "vite dev",
+		"build": "vite build",
+		"preview": "vite preview",
+		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
+		"lint": "eslint src --ext .ts,.svelte && prettier --check .",
+		"format": "prettier --write .",
+		"test": "vitest run",
+		"screenshots": "node scripts/screenshots.mjs"
+	},
+	"devDependencies": {
+		"@eslint/compat": "^2.1.1",
+		"@playwright/test": "^1.49.0",
+		"@sveltejs/adapter-node": "^5.2.9",
+		"@sveltejs/kit": "^2.9.0",
+		"@sveltejs/vite-plugin-svelte": "^4.0.4",
+		"@types/node": "^26.6.11",
+		"@typescript-eslint/eslint-plugin": "^8.17.0",
+		"@typescript-eslint/parser": "^8.17.0",
+		"eslint": "^9.16.0",
+		"eslint-plugin-svelte": "^2.46.0",
+		"globals": "^17.15.0",
+		"prettier": "^3.4.2",
+		"prettier-plugin-svelte": "^3.3.2",
+		"svelte": "^5.10.0",
+		"svelte-check": "^4.1.1",
+		"svelte-eslint-parser": "^1.13.0",
+		"typescript": "^5.7.2",
+		"vite": "^6.0.6",
+		"vitest": "^2.1.8"
+	},
+	"dependencies": {
+		"uplot": "^1.6.31"
+	},
+	"type": "module"
+}

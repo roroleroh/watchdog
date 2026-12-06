@@ -1,0 +1,33 @@
+version: '3.9'
+
+services:
+  dashboard:
+    image: ghcr.io/roroleroh/watchdog-dashboard:latest
+    restart: unless-stopped
+    env_file: /srv/watchdog-dashboard/.env
+    networks:
+      - coolify
+    labels:
+      # Traefik routing — replace HOST with your actual domain
+      traefik.enable: 'true'
+      traefik.http.routers.watchdog-dashboard.rule: 'Host(`${DOMAIN:-watchdog.example.com}`)'
+      traefik.http.routers.watchdog-dashboard.entrypoints: 'https'
+      traefik.http.routers.watchdog-dashboard.tls: 'true'
+      traefik.http.routers.watchdog-dashboard.tls.certresolver: 'letsencrypt'
+      traefik.http.services.watchdog-dashboard.loadbalancer.server.port: '3000'
+      # Security headers
+      traefik.http.middlewares.watchdog-dashboard-headers.headers.stsSeconds: '31536000'
+      traefik.http.middlewares.watchdog-dashboard-headers.headers.stsIncludeSubdomains: 'true'
+      traefik.http.middlewares.watchdog-dashboard-headers.headers.stsPreload: 'true'
+      traefik.http.middlewares.watchdog-dashboard-headers.headers.forceSTSHeader: 'true'
+      traefik.http.routers.watchdog-dashboard.middlewares: 'watchdog-dashboard-headers'
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://localhost:3000/healthz']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+networks:
+  coolify:
+    external: true

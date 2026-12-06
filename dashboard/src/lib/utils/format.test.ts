@@ -1,0 +1,130 @@
+import { describe, it, expect } from 'vitest';
+import {
+	fmtLatency,
+	fmtBytes,
+	fmtPct,
+	fmtMetric,
+	parseGoDuration,
+	uptimeWindowLabel,
+	durationBetween,
+	pivotMetrics,
+	getLatencyMs,
+	getStatus
+} from './format.js';
+
+describe('fmtLatency', () => {
+	it('formats ms under 1s', () => {
+		expect(fmtLatency(123)).toBe('123ms');
+		expect(fmtLatency(0)).toBe('0ms');
+	});
+	it('formats seconds', () => {
+		expect(fmtLatency(1500)).toBe('1.5s');
+		expect(fmtLatency(1000)).toBe('1.0s');
+	});
+	it('formats minutes', () => {
+		expect(fmtLatency(90000)).toBe('1m 30s');
+	});
+});
+
+describe('fmtBytes', () => {
+	it('formats bytes', () => {
+		expect(fmtBytes(512)).toBe('512 B');
+		expect(fmtBytes(1024)).toBe('1.0 KB');
+		expect(fmtBytes(1536)).toBe('1.5 KB');
+		expect(fmtBytes(1024 * 1024)).toBe('1.0 MB');
+	});
+});
+
+describe('fmtPct', () => {
+	it('formats percentages', () => {
+		expect(fmtPct(99.99)).toBe('99.99%');
+		expect(fmtPct(100)).toBe('100%');
+		expect(fmtPct(0)).toBe('0.00%');
+		expect(fmtPct(99.9)).toBe('99.90%');
+	});
+});
+
+describe('fmtMetric', () => {
+	it('formats _ms as latency', () => {
+		expect(fmtMetric('latency_ms', 123)).toBe('123ms');
+	});
+	it('formats _bytes', () => {
+		expect(fmtMetric('resp_bytes', 2048)).toBe('2.0 KB');
+	});
+	it('formats _pct', () => {
+		expect(fmtMetric('loss_pct', 0.5)).toBe('0.50%');
+	});
+	it('formats integers plainly', () => {
+		expect(fmtMetric('count', 42)).toBe('42');
+	});
+});
+
+describe('parseGoDuration', () => {
+	it('parses 24h0m0s', () => {
+		expect(parseGoDuration('24h0m0s')).toBe(86400);
+	});
+	it('parses 168h0m0s', () => {
+		expect(parseGoDuration('168h0m0s')).toBe(604800);
+	});
+	it('parses 720h0m0s', () => {
+		expect(parseGoDuration('720h0m0s')).toBe(2592000);
+	});
+	it('parses 2160h0m0s', () => {
+		expect(parseGoDuration('2160h0m0s')).toBe(7776000);
+	});
+});
+
+describe('uptimeWindowLabel', () => {
+	it('maps to friendly labels', () => {
+		expect(uptimeWindowLabel('24h0m0s')).toBe('24h');
+		expect(uptimeWindowLabel('168h0m0s')).toBe('7d');
+		expect(uptimeWindowLabel('720h0m0s')).toBe('30d');
+		expect(uptimeWindowLabel('2160h0m0s')).toBe('90d');
+	});
+});
+
+describe('durationBetween', () => {
+	it('formats short durations', () => {
+		const start = new Date(Date.now() - 65_000).toISOString();
+		const end = new Date().toISOString();
+		expect(durationBetween(start, end)).toBe('1m');
+	});
+});
+
+describe('pivotMetrics', () => {
+	it('groups rows by name', () => {
+		const rows = [
+			{ ts: '2024-01-01T00:00:00Z', name: 'latency_ms', value: 10 },
+			{ ts: '2024-01-01T00:01:00Z', name: 'latency_ms', value: 20 },
+			{ ts: '2024-01-01T00:00:00Z', name: 'ttfb_ms', value: 5 }
+		];
+		const result = pivotMetrics(rows);
+		expect(result.size).toBe(2);
+		expect(result.get('latency_ms')?.length).toBe(2);
+		expect(result.get('ttfb_ms')?.length).toBe(1);
+	});
+});
+
+describe('getLatencyMs', () => {
+	it('returns latency_ms directly', () => {
+		expect(getLatencyMs({ latency_ms: 42 })).toBe(42);
+	});
+	it('converts legacy Latency from ns', () => {
+		expect(getLatencyMs({ Latency: 42_000_000 })).toBeCloseTo(42);
+	});
+	it('returns 0 when missing', () => {
+		expect(getLatencyMs({})).toBe(0);
+	});
+});
+
+describe('getStatus', () => {
+	it('returns status', () => {
+		expect(getStatus({ status: 'up' })).toBe('up');
+	});
+	it('falls back to Status', () => {
+		expect(getStatus({ Status: 'down' })).toBe('down');
+	});
+	it('returns unknown when missing', () => {
+		expect(getStatus({})).toBe('unknown');
+	});
+});
