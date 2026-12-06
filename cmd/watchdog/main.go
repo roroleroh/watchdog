@@ -174,6 +174,7 @@ func cmdServe() {
 
 	// Start retention/rollup job
 	go retentionLoop(ctx, db, cfg, log)
+	go rollupLoop(ctx, db, log)
 
 	// Start reminder loop
 	go reminderLoop(ctx, eng, cfg, log)
@@ -239,13 +240,31 @@ func retentionLoop(ctx context.Context, db *store.DB, cfg *config.Config, log *s
 			); err != nil {
 				log.Error("retention", "err", err)
 			}
-			if err := db.RunRollup5m(ctx, time.Now().Add(-2*time.Hour)); err != nil {
-				log.Error("rollup 5m", "err", err)
-			}
-			// Stub 17: wire RunRollup1h into hourly job
-			if err := db.RunRollup1h(ctx, time.Now().Add(-2*time.Hour)); err != nil {
-				log.Error("rollup 1h", "err", err)
-			}
+		}
+	}
+}
+
+// rollupLoop keeps 5m/1h rollups current. Rollups resume from the newest written bucket and
+// overwrite, so running often (and once at startup, to catch up) is cheap and idempotent.
+func rollupLoop(ctx context.Context, db *store.DB, log *slog.Logger) {
+	run := func() {
+		if err := db.RunRollup5m(ctx); err != nil {
+			log.Error("rollup 5m", "err", err)
+			return
+		}
+		if err := db.RunRollup1h(ctx); err != nil {
+			log.Error("rollup 1h", "err", err)
+		}
+	}
+	run()
+	ticker := time.NewTicker(5 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			run()
 		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -908,8 +909,8 @@ func (s *DB) GetRollups1h(ctx context.Context, targetID int64, names []string, f
 func (s *DB) getRollups(ctx context.Context, table string, targetID int64, names []string, from, to time.Time) ([]*RollupRow, error) {
 	q := `SELECT r.bucket_ts, mn.name, r.min, r.max, r.avg, r.count FROM ` + table + ` r
           JOIN metric_names mn ON mn.id=r.name_id
-          WHERE r.target_id=? AND r.bucket_ts>=? AND r.bucket_ts<=?`
-	args := []interface{}{targetID, from.Unix(), to.Unix()}
+          WHERE r.target_id=? AND r.bucket_ts>=? AND r.bucket_ts<=? AND mn.name<>?`
+	args := []interface{}{targetID, from.Unix(), to.Unix(), uptimeMetric}
 	if len(names) > 0 {
 		placeholders := strings.Repeat("?,", len(names))
 		placeholders = placeholders[:len(placeholders)-1]
@@ -946,61 +947,124 @@ type UptimeResult struct {
 	Up        int     `json:"up"`
 }
 
-// GetUptime calculates uptime percentage for given windows.
-// Windows > 7d use rollup_1h uptime counts; windows > 2h use rollup_5m; otherwise raw samples.
+// DailyUptime is one UTC day of uptime. UptimePct is null when there were no checks.
+type DailyUptime struct {
+	Day       string   `json:"day"` // YYYY-MM-DD (UTC)
+	UptimePct *float64 `json:"uptime_pct"`
+	Total     int      `json:"total"`
+	Up        int      `json:"up"`
+}
+
+// upStatusSQL counts degraded as up: the service answered, just not within limits.
+const upStatusSQL = `CASE WHEN status IN (1,2) THEN 1 ELSE 0 END`
+
+// FormatWindow renders a duration the way the API accepts it ("24h", "7d").
+func FormatWindow(d time.Duration) string {
+	if d > 24*time.Hour && d%(24*time.Hour) == 0 {
+		return strconv.Itoa(int(d/(24*time.Hour))) + "d"
+	}
+	if d%time.Hour == 0 {
+		return strconv.Itoa(int(d/time.Hour)) + "h"
+	}
+	return d.String()
+}
+
+// GetUptime calculates uptime percentage for given windows. Raw samples are used where they
+// exist; for windows longer than raw retention the hourly rollup counts are used when they
+// cover more checks than the raw samples do.
 func (s *DB) GetUptime(ctx context.Context, targetID int64, windows []time.Duration) ([]*UptimeResult, error) {
 	now := time.Now().UTC()
-	var results []*UptimeResult
-
-	// Get uptime metric name_id once (used in rollup path)
-	var uptimeNameID sql.NullInt64
-	s.db.QueryRowContext(ctx, `SELECT id FROM metric_names WHERE name='uptime_pct'`).Scan(&uptimeNameID) //nolint:errcheck
-
+	upID, err := s.lookupMetricName(ctx, uptimeMetric)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]*UptimeResult, 0, len(windows))
 	for _, w := range windows {
 		from := now.Add(-w)
-		var upCount, totalCount int
-
-		if w > 7*24*time.Hour {
-			// Use rollups_1h for uptime counts
-			bucketSec := int64(60 * 60)
-			rows, err := s.db.QueryContext(ctx, `
-				SELECT SUM(up_count), SUM(total_count) FROM rollups_1h
-				WHERE target_id=? AND bucket_ts>=? AND bucket_ts<=?`,
-				targetID, from.Unix()/bucketSec*bucketSec, now.Unix())
-			if err == nil {
-				rows.Next()
-				var up, total sql.NullInt64
-				rows.Scan(&up, &total) //nolint:errcheck
-				rows.Close()
-				if total.Valid && total.Int64 > 0 {
-					upCount = int(up.Int64)
-					totalCount = int(total.Int64)
-				}
-			}
+		var up, total int
+		if err := s.db.QueryRowContext(ctx,
+			`SELECT COALESCE(SUM(`+upStatusSQL+`),0), COUNT(*) FROM samples
+             WHERE target_id=? AND ts>=? AND ts<=?`,
+			targetID, from.Unix(), now.Unix(),
+		).Scan(&up, &total); err != nil {
+			return nil, err
 		}
-		// Fall back to raw samples if rollup not available or window is short
-		if totalCount == 0 {
-			err := s.db.QueryRowContext(ctx,
-				`SELECT COUNT(CASE WHEN status=1 THEN 1 END), COUNT(*) FROM samples
-	             WHERE target_id=? AND ts>=? AND ts<=?`,
-				targetID, from.Unix(), now.Unix(),
-			).Scan(&upCount, &totalCount)
-			if err != nil {
+		if w > 6*24*time.Hour && upID != 0 {
+			var rUp, rTotal int
+			if err := s.db.QueryRowContext(ctx,
+				`SELECT COALESCE(SUM(up_count),0), COALESCE(SUM(total_count),0) FROM rollups_1h
+                 WHERE target_id=? AND name_id=? AND bucket_ts>=?`,
+				targetID, upID, from.Unix()/3600*3600,
+			).Scan(&rUp, &rTotal); err != nil {
 				return nil, err
+			}
+			if rTotal > total {
+				up, total = rUp, rTotal
 			}
 		}
 		pct := 0.0
-		if totalCount > 0 {
-			pct = float64(upCount) / float64(totalCount) * 100
+		if total > 0 {
+			pct = float64(up) / float64(total) * 100
 		}
-		results = append(results, &UptimeResult{
-			Window:    w.String(),
-			UptimePct: pct,
-			Total:     totalCount,
-			Up:        upCount,
-		})
+		results = append(results, &UptimeResult{Window: FormatWindow(w), UptimePct: pct, Total: total, Up: up})
 	}
 	return results, nil
+}
+
+// GetDailyUptime returns one entry per UTC day for the last `days` days (oldest first).
+// Each day uses whichever source (raw samples or hourly rollups) saw more checks.
+func (s *DB) GetDailyUptime(ctx context.Context, targetID int64, days int) ([]*DailyUptime, error) {
+	const day = 86400
+	now := time.Now().UTC()
+	startDay := now.Unix()/day - int64(days-1)
+	type cnt struct{ up, total int }
+	best := make(map[int64]cnt)
+
+	collect := func(q string, args ...interface{}) error {
+		rows, err := s.db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var d int64
+			var c cnt
+			if err := rows.Scan(&d, &c.up, &c.total); err != nil {
+				return err
+			}
+			if c.total > best[d].total {
+				best[d] = c
+			}
+		}
+		return rows.Err()
+	}
+	if err := collect(`SELECT ts/86400, SUM(`+upStatusSQL+`), COUNT(*) FROM samples
+	                   WHERE target_id=? AND ts>=? GROUP BY ts/86400`, targetID, startDay*day); err != nil {
+		return nil, err
+	}
+	upID, err := s.lookupMetricName(ctx, uptimeMetric)
+	if err != nil {
+		return nil, err
+	}
+	if upID != 0 {
+		if err := collect(`SELECT bucket_ts/86400, SUM(up_count), SUM(total_count) FROM rollups_1h
+		                   WHERE target_id=? AND name_id=? AND bucket_ts>=? GROUP BY bucket_ts/86400`,
+			targetID, upID, startDay*day); err != nil {
+			return nil, err
+		}
+	}
+
+	out := make([]*DailyUptime, 0, days)
+	for d := startDay; d < startDay+int64(days); d++ {
+		c := best[d]
+		e := &DailyUptime{Day: time.Unix(d*day, 0).UTC().Format("2006-01-02"), Total: c.total, Up: c.up}
+		if c.total > 0 {
+			pct := float64(c.up) / float64(c.total) * 100
+			e.UptimePct = &pct
+		}
+		out = append(out, e)
+	}
+	return out, nil
 }
 
 // ---- Incidents ----
@@ -1649,70 +1713,89 @@ func (s *DB) RunRetention(ctx context.Context, rawDur, rollup5mDur, rollup1hDur 
 	})
 }
 
-// RunRollup5m aggregates raw metrics into 5-minute buckets.
-func (s *DB) RunRollup5m(ctx context.Context, since time.Time) error {
-	// Find uncovered 5m buckets
-	bucketSec := int64(5 * 60)
-	fromBucket := since.Unix() / bucketSec * bucketSec
+// uptimeMetric is a reserved metric name. Its rollup rows carry per-bucket up/total sample
+// counts (min/max/avg are NULL) and it is hidden from metric queries.
+const uptimeMetric = "_uptime"
 
-	// Get raw metrics since last rollup
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT target_id, name_id, ts, value FROM metrics
-		WHERE ts >= ?
-		ORDER BY target_id, name_id, ts`, fromBucket)
-	if err != nil {
+// lookupMetricName returns the id for name, or 0 if it does not exist yet.
+func (s *DB) lookupMetricName(ctx context.Context, name string) (int64, error) {
+	var id int64
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM metric_names WHERE name=?`, name).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
+}
+
+func (s *DB) ensureMetricName(ctx context.Context, name string) (int64, error) {
+	if id, err := s.lookupMetricName(ctx, name); err != nil || id != 0 {
+		return id, err
+	}
+	if err := s.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO metric_names (name) VALUES (?)`, name)
 		return err
+	}); err != nil {
+		return 0, err
 	}
-	defer rows.Close()
+	return s.lookupMetricName(ctx, name)
+}
 
-	type key struct {
-		targetID int64
-		nameID   int64
-		bucket   int64
-	}
-	type agg struct {
-		min, max, sum float64
-		count         int
-	}
-	aggMap := make(map[key]*agg)
+// rollupResume returns the bucket to resume from: the newest bucket already written (it may
+// have been partial), or 0 when the table is empty so everything still in the source is
+// rolled up. Rollups recompute whole buckets and overwrite, so re-running is idempotent.
+func (s *DB) rollupResume(ctx context.Context, table string) (int64, error) {
+	var maxTs sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT MAX(bucket_ts) FROM `+table).Scan(&maxTs)
+	return maxTs.Int64, err
+}
 
-	for rows.Next() {
-		var targetID, nameID int64
-		var ts int64
-		var val float64
-		if err := rows.Scan(&targetID, &nameID, &ts, &val); err != nil {
+type rollupKey struct{ target, name, bucket int64 }
+
+type rollupAgg struct {
+	min, max, sum float64 // sum = Σ avg*count (weighted)
+	count         int64
+	up, total     int64
+	uptime        bool
+}
+
+func (a *rollupAgg) add(min, max, wsum float64, count int64) {
+	if a.count == 0 || min < a.min {
+		a.min = min
+	}
+	if a.count == 0 || max > a.max {
+		a.max = max
+	}
+	a.sum += wsum
+	a.count += count
+}
+
+func (s *DB) writeRollups(ctx context.Context, table string, aggs map[rollupKey]*rollupAgg) error {
+	if len(aggs) == 0 {
+		return nil
+	}
+	return s.Write(ctx, func(tx *sql.Tx) error {
+		stmt, err := tx.PrepareContext(ctx, `
+			INSERT INTO `+table+` (target_id, bucket_ts, name_id, min, max, avg, count, up_count, total_count)
+			VALUES (?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(target_id, bucket_ts, name_id) DO UPDATE SET
+			min=excluded.min, max=excluded.max, avg=excluded.avg, count=excluded.count,
+			up_count=excluded.up_count, total_count=excluded.total_count`)
+		if err != nil {
 			return err
 		}
-		bucket := ts / bucketSec * bucketSec
-		k := key{targetID, nameID, bucket}
-		if a, ok := aggMap[k]; ok {
-			if val < a.min {
-				a.min = val
+		defer stmt.Close()
+		for k, a := range aggs {
+			var mn, mx, avg interface{}
+			count := a.count
+			if a.uptime {
+				count = a.total
+			} else {
+				if a.count == 0 {
+					continue
+				}
+				mn, mx, avg = a.min, a.max, a.sum/float64(a.count)
 			}
-			if val > a.max {
-				a.max = val
-			}
-			a.sum += val
-			a.count++
-		} else {
-			aggMap[k] = &agg{min: val, max: val, sum: val, count: 1}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-
-	return s.Write(ctx, func(tx *sql.Tx) error {
-		for k, a := range aggMap {
-			_, err := tx.ExecContext(ctx, `
-				INSERT INTO rollups_5m (target_id, bucket_ts, name_id, min, max, avg, count)
-				VALUES (?,?,?,?,?,?,?)
-				ON CONFLICT(target_id, bucket_ts, name_id) DO UPDATE SET
-				min=MIN(excluded.min, min), max=MAX(excluded.max, max),
-				avg=(avg*count + excluded.avg*excluded.count)/(count+excluded.count),
-				count=count+excluded.count`,
-				k.targetID, k.bucket, k.nameID, a.min, a.max, a.sum/float64(a.count), a.count)
-			if err != nil {
+			if _, err := stmt.ExecContext(ctx, k.target, k.bucket, k.name, mn, mx, avg, count, a.up, a.total); err != nil {
 				return err
 			}
 		}
@@ -1720,78 +1803,110 @@ func (s *DB) RunRollup5m(ctx context.Context, since time.Time) error {
 	})
 }
 
-// RunRollup1h aggregates 5-minute rollups into 1-hour buckets (stub 17).
-func (s *DB) RunRollup1h(ctx context.Context, since time.Time) error {
-	bucketSec := int64(60 * 60)
-	fromBucket := since.Unix() / bucketSec * bucketSec
+// RunRollup5m aggregates raw metrics and sample up/total counts into 5-minute buckets.
+func (s *DB) RunRollup5m(ctx context.Context) error {
+	const step = 300
+	from, err := s.rollupResume(ctx, "rollups_5m")
+	if err != nil {
+		return err
+	}
+	upID, err := s.ensureMetricName(ctx, uptimeMetric)
+	if err != nil {
+		return err
+	}
+	aggs := make(map[rollupKey]*rollupAgg)
 
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT target_id, name_id, ts, value FROM metrics WHERE ts >= ?`, from)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var t, n, ts int64
+		var v float64
+		if err := rows.Scan(&t, &n, &ts, &v); err != nil {
+			rows.Close()
+			return err
+		}
+		k := rollupKey{t, n, ts / step * step}
+		a := aggs[k]
+		if a == nil {
+			a = &rollupAgg{}
+			aggs[k] = a
+		}
+		a.add(v, v, v, 1)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	rows, err = s.db.QueryContext(ctx,
+		`SELECT target_id, ts/300*300, SUM(`+upStatusSQL+`), COUNT(*) FROM samples
+		 WHERE ts >= ? GROUP BY target_id, ts/300`, from)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var t, b, up, total int64
+		if err := rows.Scan(&t, &b, &up, &total); err != nil {
+			rows.Close()
+			return err
+		}
+		aggs[rollupKey{t, upID, b}] = &rollupAgg{up: up, total: total, uptime: true}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return s.writeRollups(ctx, "rollups_5m", aggs)
+}
+
+// RunRollup1h aggregates 5-minute rollups into 1-hour buckets.
+func (s *DB) RunRollup1h(ctx context.Context) error {
+	const step = 3600
+	from, err := s.rollupResume(ctx, "rollups_1h")
+	if err != nil {
+		return err
+	}
+	upID, err := s.lookupMetricName(ctx, uptimeMetric)
+	if err != nil {
+		return err
+	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT target_id, name_id, bucket_ts, min, max, avg, count
-		FROM rollups_5m
-		WHERE bucket_ts >= ?
-		ORDER BY target_id, name_id, bucket_ts`, fromBucket)
+		SELECT target_id, name_id, bucket_ts, min, max, avg, count, up_count, total_count
+		FROM rollups_5m WHERE bucket_ts >= ?`, from)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-
-	type key struct {
-		targetID int64
-		nameID   int64
-		bucket   int64
-	}
-	type agg struct {
-		min, max, wavgSum float64
-		totalCount        int64
-	}
-	aggMap := make(map[key]*agg)
-
+	aggs := make(map[rollupKey]*rollupAgg)
 	for rows.Next() {
-		var targetID, nameID int64
-		var bucketTs int64
-		var min, max, avg float64
-		var count int64
-		if err := rows.Scan(&targetID, &nameID, &bucketTs, &min, &max, &avg, &count); err != nil {
+		var t, n, b int64
+		var mn, mx, avg sql.NullFloat64
+		var count sql.NullInt64
+		var up, total int64
+		if err := rows.Scan(&t, &n, &b, &mn, &mx, &avg, &count, &up, &total); err != nil {
 			return err
 		}
-		bucket := bucketTs / bucketSec * bucketSec
-		k := key{targetID, nameID, bucket}
-		if a, ok := aggMap[k]; ok {
-			if min < a.min {
-				a.min = min
-			}
-			if max > a.max {
-				a.max = max
-			}
-			a.wavgSum += avg * float64(count)
-			a.totalCount += count
-		} else {
-			aggMap[k] = &agg{min: min, max: max, wavgSum: avg * float64(count), totalCount: count}
+		k := rollupKey{t, n, b / step * step}
+		a := aggs[k]
+		if a == nil {
+			a = &rollupAgg{uptime: upID != 0 && n == upID}
+			aggs[k] = a
+		}
+		if a.uptime {
+			a.up += up
+			a.total += total
+		} else if avg.Valid && count.Int64 > 0 {
+			a.add(mn.Float64, mx.Float64, avg.Float64*float64(count.Int64), count.Int64)
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-
-	return s.Write(ctx, func(tx *sql.Tx) error {
-		for k, a := range aggMap {
-			if a.totalCount == 0 {
-				continue
-			}
-			_, err := tx.ExecContext(ctx, `
-				INSERT INTO rollups_1h (target_id, bucket_ts, name_id, min, max, avg, count)
-				VALUES (?,?,?,?,?,?,?)
-				ON CONFLICT(target_id, bucket_ts, name_id) DO UPDATE SET
-				min=MIN(excluded.min, min), max=MAX(excluded.max, max),
-				avg=(avg*count + excluded.avg*excluded.count)/(count+excluded.count),
-				count=count+excluded.count`,
-				k.targetID, k.bucket, k.nameID, a.min, a.max, a.wavgSum/float64(a.totalCount), a.totalCount)
-			if err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	rows.Close()
+	return s.writeRollups(ctx, "rollups_1h", aggs)
 }
 
 // DBStats returns a summary for the /health endpoint.
@@ -1885,7 +2000,7 @@ type TreeNode struct {
 
 type TreeItem struct {
 	Target   *Target     `json:"target"`
-	Children []*TreeItem `json:"children,omitempty"`
+	Children []*TreeItem `json:"children"`
 }
 
 func (s *DB) GetTree(ctx context.Context) ([]*TreeNode, error) {
@@ -1911,16 +2026,16 @@ func (s *DB) GetTree(ctx context.Context) ([]*TreeNode, error) {
 
 	var buildItem func(t *Target) *TreeItem
 	buildItem = func(t *Target) *TreeItem {
-		item := &TreeItem{Target: t}
+		item := &TreeItem{Target: t, Children: []*TreeItem{}}
 		for _, child := range childMap[t.ID] {
 			item.Children = append(item.Children, buildItem(child))
 		}
 		return item
 	}
 
-	var nodes []*TreeNode
+	nodes := []*TreeNode{}
 	for _, o := range owners {
-		node := &TreeNode{Owner: o}
+		node := &TreeNode{Owner: o, Targets: []*TreeItem{}}
 		for _, t := range allTargets {
 			if t.OwnerID == o.ID && t.ParentID == nil {
 				node.Targets = append(node.Targets, buildItem(t))

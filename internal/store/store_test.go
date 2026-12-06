@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"log/slog"
 	"os"
@@ -489,5 +490,90 @@ func TestDeleteTargetCascades(t *testing.T) {
 	}
 	if got.SuppressedByTargetID != nil {
 		t.Error("suppressed_by_target_id should be cleared")
+	}
+}
+
+// TestRollupsIdempotentWithUptime checks that re-running rollups does not double-count and
+// that up/total counts flow into uptime windows and the daily series.
+func TestRollupsIdempotentWithUptime(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	owner, _ := db.GetOwnerBySlug(ctx, "internal")
+	target := &Target{
+		Slug: "rollup-test", Name: "Rollup Test", OwnerID: owner.ID, Type: "http",
+		Tags: []string{}, IntervalS: 60, TimeoutS: 10,
+		FailThreshold: 2, RecoverThreshold: 1, Enabled: true, State: StateUnknown,
+	}
+	if err := db.CreateTarget(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+
+	// 10 samples, one per minute, 3 hours ago: 8 up, 1 degraded (counts as up), 1 down.
+	base := time.Now().UTC().Add(-3 * time.Hour).Truncate(time.Hour)
+	for i := 0; i < 10; i++ {
+		st := StatusUp
+		switch i {
+		case 3:
+			st = StatusDegraded
+		case 7:
+			st = StatusDown
+		}
+		s := &Sample{TargetID: target.ID, Ts: base.Add(time.Duration(i) * time.Minute), Status: st}
+		if err := db.InsertSampleAndMetrics(ctx, s, map[string]float64{"latency_ms": float64(10 * (i + 1))}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for run := 0; run < 3; run++ {
+		if err := db.RunRollup5m(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.RunRollup1h(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rows, err := db.GetRollups1h(ctx, target.ID, nil, base.Add(-time.Hour), base.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Name != "latency_ms" {
+		t.Fatalf("want one latency_ms 1h row (no _uptime leak), got %+v", rows)
+	}
+	if r := rows[0]; r.Count != 10 || r.Min != 10 || r.Max != 100 || r.Avg != 55 {
+		t.Errorf("1h rollup after 3 runs: count=%d min=%v max=%v avg=%v, want 10/10/100/55", r.Count, r.Min, r.Max, r.Avg)
+	}
+
+	// Drop the raw samples so the 30d window must come from the rollup counts.
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM samples WHERE target_id=?`, target.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	up, err := db.GetUptime(ctx, target.ID, []time.Duration{24 * time.Hour, 30 * 24 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if up[0].Window != "24h" || up[1].Window != "30d" {
+		t.Errorf("window labels: %q %q", up[0].Window, up[1].Window)
+	}
+	if up[1].Total != 10 || up[1].Up != 9 {
+		t.Errorf("30d uptime from rollups: up=%d total=%d, want 9/10", up[1].Up, up[1].Total)
+	}
+
+	daily, err := db.GetDailyUptime(ctx, target.ID, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(daily) != 3 {
+		t.Fatalf("want 3 days, got %d", len(daily))
+	}
+	var seen int
+	for _, d := range daily {
+		seen += d.Total
+	}
+	if seen != 10 {
+		t.Errorf("daily totals sum to %d, want 10", seen)
 	}
 }

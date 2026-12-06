@@ -847,7 +847,23 @@ func (s *Server) handleGetUptime(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
-	s.writeJSON(w, http.StatusOK, map[string]interface{}{"data": results})
+	resp := map[string]interface{}{"data": results}
+
+	// ?daily=N adds one entry per UTC day for the last N days (1..366), oldest first.
+	if v := r.URL.Query().Get("daily"); v != "" {
+		days, err := strconv.Atoi(v)
+		if err != nil || days < 1 || days > 366 {
+			s.writeError(w, http.StatusBadRequest, "bad_request", "daily must be 1..366")
+			return
+		}
+		daily, err := s.store.GetDailyUptime(r.Context(), t.ID, days)
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+		resp["daily"] = daily
+	}
+	s.writeJSON(w, http.StatusOK, resp)
 }
 
 // ---- Summary & Tree ----
