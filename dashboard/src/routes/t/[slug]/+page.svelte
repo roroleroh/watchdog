@@ -74,6 +74,8 @@
 	}
 
 	// Svelte action: initializes a uPlot chart inside `el` for metric `name`.
+	const CHART_H = 120;
+
 	function initChart(el: HTMLElement, name: string) {
 		let ro: ResizeObserver | null = null;
 
@@ -95,21 +97,24 @@
 
 			const opts: Record<string, any> = {
 				width: el.offsetWidth || 380,
-				height: 80,
+				height: CHART_H,
 				cursor: { sync: { key: 'wd-charts' } },
 				legend: { show: false },
 				axes: [
 					{
 						stroke: textColor,
 						grid: { stroke: gridColor, width: 1 },
-						ticks: { stroke: gridColor },
-						size: 0
+						ticks: { stroke: gridColor, size: 4 },
+						size: 22,
+						font: '11px Inter, system-ui'
 					},
 					{
 						stroke: textColor,
 						grid: { stroke: gridColor, width: 1 },
-						size: 40,
-						font: '11px Inter, system-ui'
+						size: 58,
+						font: '11px Inter, system-ui',
+						// Unit-aware tick labels ("1.2 KB", "250ms") so wide values aren't clipped.
+						values: (_u: unknown, splits: number[]) => splits.map((v) => fmtMetric(name, v))
 					}
 				],
 				series: [
@@ -129,7 +134,7 @@
 			const chart = new UPlot(opts, [xs, ys], el);
 
 			ro = new ResizeObserver(() => {
-				chart.setSize({ width: el.offsetWidth, height: 80 });
+				chart.setSize({ width: el.offsetWidth, height: CHART_H });
 			});
 			ro.observe(el);
 		});
@@ -457,7 +462,7 @@
 
 	.chart-placeholder {
 		width: 100%;
-		height: 80px;
+		height: 120px;
 		background: var(--bg-active);
 		border-radius: 2px;
 		opacity: 0.4;
