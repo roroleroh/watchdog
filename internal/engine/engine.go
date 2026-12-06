@@ -248,9 +248,10 @@ func (e *Engine) applyThresholds(t *store.Target, status store.Status) store.Tar
 	case up >= t.RecoverThreshold && currentState != store.StatePaused:
 		// Recovery from any non-paused state (bug 3a)
 		return store.StateUp
-	case currentState == store.StateUnknown:
-		// First result for unknown: reflect the status directly
-		return statusToState(status)
+	case currentState == store.StateUnknown && status == store.StatusUp:
+		// First good result for unknown → up. A first failure stays unknown
+		// until fail_threshold is reached, so a single blip at startup doesn't page.
+		return store.StateUp
 	default:
 		return currentState
 	}
