@@ -9,6 +9,10 @@ DATA_DIR="/var/lib/watchdog"
 CONFIG_DIR="/etc/watchdog"
 BINARY_NAME="watchdog"
 
+# Install prerequisites (jq needed by update.sh for reliable JSON parsing)
+echo "==> Installing prerequisites..."
+apt-get install -y --no-install-recommends jq curl
+
 # Detect architecture
 ARCH="$(uname -m)"
 case "$ARCH" in

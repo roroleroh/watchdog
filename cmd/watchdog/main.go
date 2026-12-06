@@ -48,6 +48,8 @@ func main() {
 			os.Exit(1)
 		}
 		cmdApikeyCreate()
+	case "notify":
+		cmdNotify()
 	case "version":
 		fmt.Println(version)
 	default:
@@ -64,6 +66,7 @@ func printUsage() {
 	fmt.Println("  keepalive         run the Oracle idle-reclaim CPU keeper")
 	fmt.Println("  migrate           run database migrations and exit")
 	fmt.Println("  apikey create     create a new API key")
+	fmt.Println("  notify            send a notification via ntfy (reads /etc/watchdog/config.yaml)")
 	fmt.Println("  version           print version and exit")
 }
 
@@ -239,6 +242,10 @@ func retentionLoop(ctx context.Context, db *store.DB, cfg *config.Config, log *s
 			if err := db.RunRollup5m(ctx, time.Now().Add(-2*time.Hour)); err != nil {
 				log.Error("rollup 5m", "err", err)
 			}
+			// Stub 17: wire RunRollup1h into hourly job
+			if err := db.RunRollup1h(ctx, time.Now().Add(-2*time.Hour)); err != nil {
+				log.Error("rollup 1h", "err", err)
+			}
 		}
 	}
 }
@@ -373,6 +380,59 @@ func generateKey() (string, error) {
 func hashKey(raw string) string {
 	h := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(h[:])
+}
+
+// cmdNotify sends a one-shot notification via ntfy using the config in /etc/watchdog/config.yaml.
+// Usage: watchdog notify --title "..." --message "..." [--priority N]
+func cmdNotify() {
+	title := ""
+	message := ""
+	priority := 3
+	for i := 2; i < len(os.Args); i++ {
+		switch os.Args[i] {
+		case "--title":
+			if i+1 < len(os.Args) {
+				title = os.Args[i+1]
+				i++
+			}
+		case "--message":
+			if i+1 < len(os.Args) {
+				message = os.Args[i+1]
+				i++
+			}
+		case "--priority":
+			if i+1 < len(os.Args) {
+				fmt.Sscanf(os.Args[i+1], "%d", &priority)
+				i++
+			}
+		}
+	}
+	if title == "" || message == "" {
+		fmt.Fprintln(os.Stderr, "usage: watchdog notify --title <title> --message <message> [--priority 1-5]")
+		os.Exit(1)
+	}
+
+	log := newLogger()
+	cfg, err := loadConfig(os.Args[2:])
+	if err != nil {
+		log.Error("load config", "err", err)
+		os.Exit(1)
+	}
+	if cfg.Ntfy.URL == "" || cfg.Ntfy.Topic == "" {
+		fmt.Fprintln(os.Stderr, "ntfy.url and ntfy.topic must be set in config")
+		os.Exit(1)
+	}
+
+	notifier := notify.NewNtfyNotifier(cfg.Ntfy.URL, cfg.Ntfy.Topic, cfg.Ntfy.Token, log)
+	ctx := context.Background()
+	if err := notifier.Send(ctx, notify.Notification{
+		Title:    title,
+		Body:     message,
+		Priority: priority,
+	}); err != nil {
+		log.Error("send notification", "err", err)
+		os.Exit(1)
+	}
 }
 
 func setMemLimit(limit string) error {

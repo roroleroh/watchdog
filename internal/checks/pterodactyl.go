@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -113,18 +114,25 @@ func (p *pterodactylChecker) Check(ctx context.Context, t Target) Result {
 	serversReq.Header.Set("Authorization", "Bearer "+cfg.ClientAPIKey)
 	serversReq.Header.Set("Accept", "application/json")
 
+	children := make(map[string]ChildResult)
+	var serverList struct {
+		Data []struct {
+			Attributes PteroServerInfo `json:"attributes"`
+		} `json:"data"`
+	}
+
 	serversResp, err := client.Do(serversReq)
 	if err == nil && serversResp.StatusCode == http.StatusOK {
 		defer serversResp.Body.Close()
-		var serverList struct {
-			Data []struct {
-				Attributes PteroServerInfo `json:"attributes"`
-			} `json:"data"`
-		}
 		if json.NewDecoder(serversResp.Body).Decode(&serverList) == nil {
 			serverStates := make(map[string]string)
 			for _, srv := range serverList.Data {
 				serverStates[srv.Attributes.Identifier] = srv.Attributes.State
+				// Fetch resource stats for this server
+				childSlug := "ptero-" + strings.ToLower(srv.Attributes.Identifier)
+				childResult := p.fetchServerResources(ctx, client, cfg, srv.Attributes)
+				childResult.Name = srv.Attributes.Name
+				children[childSlug] = childResult
 			}
 			info["server_states"] = serverStates
 		}
@@ -136,9 +144,69 @@ func (p *pterodactylChecker) Check(ctx context.Context, t Target) Result {
 	}
 
 	return Result{
-		Status:  status,
-		Latency: panelLatency,
-		Metrics: metrics,
-		Info:    info,
+		Status:   status,
+		Latency:  panelLatency,
+		Metrics:  metrics,
+		Info:     info,
+		Children: children,
+	}
+}
+
+// fetchServerResources fetches resource stats for a single pterodactyl server.
+func (p *pterodactylChecker) fetchServerResources(ctx context.Context, client *http.Client, cfg PterodactylConfig, srv PteroServerInfo) ChildResult {
+	url := cfg.PanelURL + "/api/client/servers/" + srv.Identifier + "/resources"
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return ChildResult{Status: StatusDown, Info: map[string]any{"error": err.Error()}}
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.ClientAPIKey)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return ChildResult{Status: StatusDown, Info: map[string]any{"error": err.Error()}}
+	}
+	defer resp.Body.Close()
+
+	var res struct {
+		Attributes struct {
+			CurrentState string `json:"current_state"`
+			Resources    struct {
+				CPUAbsolute float64 `json:"cpu_absolute"`
+				MemoryBytes int64   `json:"memory_bytes"`
+				DiskBytes   int64   `json:"disk_bytes"`
+				NetworkRx   int64   `json:"network_rx_bytes"`
+				NetworkTx   int64   `json:"network_tx_bytes"`
+				Uptime      int64   `json:"uptime"`
+			} `json:"resources"`
+		} `json:"attributes"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return ChildResult{Status: StatusDown, Info: map[string]any{"error": "decode: " + err.Error()}}
+	}
+
+	a := res.Attributes
+	r := a.Resources
+
+	// Determine server memory limit from server attributes (not in resources endpoint)
+	childStatus := StatusUp
+	switch a.CurrentState {
+	case "offline", "stopping":
+		childStatus = StatusDown
+	case "starting":
+		childStatus = StatusDegraded
+	}
+
+	return ChildResult{
+		Status: childStatus,
+		Metrics: map[string]float64{
+			"cpu_pct":      r.CPUAbsolute,
+			"mem_bytes":    float64(r.MemoryBytes),
+			"disk_bytes":   float64(r.DiskBytes),
+			"net_rx_bytes": float64(r.NetworkRx),
+			"net_tx_bytes": float64(r.NetworkTx),
+			"uptime_s":     float64(r.Uptime / 1000), // uptime is in ms
+		},
+		Info: map[string]any{"state": a.CurrentState},
 	}
 }

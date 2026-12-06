@@ -335,3 +335,244 @@ func TestDependencySuppression(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+// TestDegradedNeverDown verifies bug 3b: a degraded result never pushes the target to down.
+func TestDegradedNeverDown(t *testing.T) {
+	s := newTestStore(t)
+	fn := &fakeNotifier{}
+	e := newTestEngine(t, s, fn)
+	ctx := context.Background()
+
+	tgt := setupTarget(t, s, "test-degraded", []string{"critical"})
+
+	// Two degraded results should NOT trigger down
+	for i := 0; i < 3; i++ {
+		tgt, _ = s.GetTargetBySlug(ctx, "test-degraded")
+		r := ResultWithTarget{
+			Target:    tgt,
+			Result:    checks.Result{Status: checks.StatusDegraded},
+			CheckedAt: time.Now().Add(time.Duration(i) * time.Second),
+		}
+		e.ProcessResult(ctx, r)
+	}
+
+	tgt, _ = s.GetTargetBySlug(ctx, "test-degraded")
+	if tgt.State == store.StateDown {
+		t.Error("degraded results should not cause state=down")
+	}
+	if tgt.State != store.StateDegraded {
+		t.Errorf("expected state=degraded, got %s", tgt.State)
+	}
+}
+
+// TestRecoveryFromUnknown verifies bug 3a: recovery works from any non-paused state including unknown.
+func TestRecoveryFromUnknown(t *testing.T) {
+	s := newTestStore(t)
+	fn := &fakeNotifier{}
+	e := newTestEngine(t, s, fn)
+	ctx := context.Background()
+
+	tgt := setupTarget(t, s, "test-recover-unknown", []string{})
+
+	// Single up result from unknown state → should become up
+	r := ResultWithTarget{
+		Target:    tgt,
+		Result:    checks.Result{Status: checks.StatusUp},
+		CheckedAt: time.Now(),
+	}
+	e.ProcessResult(ctx, r)
+
+	tgt, _ = s.GetTargetBySlug(ctx, "test-recover-unknown")
+	if tgt.State != store.StateUp {
+		t.Errorf("expected state=up after first up from unknown, got %s", tgt.State)
+	}
+}
+
+// TestRulePerRuleIncident verifies bug 4: two rules on same target have separate incidents.
+func TestRulePerRuleIncident(t *testing.T) {
+	s := newTestStore(t)
+	fn := &fakeNotifier{}
+	e := newTestEngine(t, s, fn)
+	ctx := context.Background()
+
+	tgt := setupTarget(t, s, "test-two-rules", []string{"critical"})
+
+	thresh1 := 10.0
+	thresh2 := 20.0
+	boolT := true
+	rule1 := &store.Rule{
+		Name: "low-battery", Selector: []byte(`{"slugs":["test-two-rules"]}`),
+		Metric: strPtr("battery"), Op: strPtr("<"), Value: &thresh1,
+		Severity: "warning", Notify: &boolT, Enabled: true,
+	}
+	rule2 := &store.Rule{
+		Name: "low-mem", Selector: []byte(`{"slugs":["test-two-rules"]}`),
+		Metric: strPtr("mem"), Op: strPtr("<"), Value: &thresh2,
+		Severity: "warning", Notify: &boolT, Enabled: true,
+	}
+	s.CreateRule(ctx, rule1)
+	s.CreateRule(ctx, rule2)
+
+	// Trigger both rules
+	tgt, _ = s.GetTargetBySlug(ctx, "test-two-rules")
+	r := ResultWithTarget{
+		Target: tgt,
+		Result: checks.Result{
+			Status:  checks.StatusUp,
+			Metrics: map[string]float64{"battery": 5, "mem": 15},
+		},
+		CheckedAt: time.Now(),
+	}
+	e.ProcessResult(ctx, r)
+
+	boolTrue := true
+	incidents, _ := s.ListIncidents(ctx, store.IncidentFilter{Open: &boolTrue, TargetID: &tgt.ID})
+	threshCount := 0
+	ruleIDs := make(map[int64]bool)
+	for _, inc := range incidents {
+		if inc.Kind == "threshold" {
+			threshCount++
+			if inc.RuleID != nil {
+				ruleIDs[*inc.RuleID] = true
+			}
+		}
+	}
+	if threshCount != 2 {
+		t.Errorf("expected 2 threshold incidents (one per rule), got %d", threshCount)
+	}
+	if len(ruleIDs) != 2 {
+		t.Errorf("expected incidents keyed by 2 different rule IDs, got %d", len(ruleIDs))
+	}
+}
+
+// TestRuleForDuration verifies bug 5: a rule with "for" only triggers after the duration elapses.
+func TestRuleForDuration(t *testing.T) {
+	s := newTestStore(t)
+	fn := &fakeNotifier{}
+	e := newTestEngine(t, s, fn)
+	ctx := context.Background()
+
+	tgt := setupTarget(t, s, "test-for-dur", []string{"critical"})
+
+	thresh := 10.0
+	forDur := "5m"
+	boolT := true
+	rule := &store.Rule{
+		Name: "battery-low-for", Selector: []byte(`{"slugs":["test-for-dur"]}`),
+		Metric: strPtr("battery"), Op: strPtr("<"), Value: &thresh,
+		ForDur: &forDur, Severity: "warning", Notify: &boolT, Enabled: true,
+	}
+	s.CreateRule(ctx, rule)
+
+	now := time.Now()
+
+	// First sample: condition true but duration not elapsed
+	tgt, _ = s.GetTargetBySlug(ctx, "test-for-dur")
+	e.ProcessResult(ctx, ResultWithTarget{
+		Target:    tgt,
+		Result:    checks.Result{Status: checks.StatusUp, Metrics: map[string]float64{"battery": 5}},
+		CheckedAt: now,
+	})
+
+	boolTrue := true
+	incidents, _ := s.ListIncidents(ctx, store.IncidentFilter{Open: &boolTrue, TargetID: &tgt.ID})
+	for _, inc := range incidents {
+		if inc.Kind == "threshold" {
+			t.Error("should not have incident before 'for' duration elapses")
+		}
+	}
+
+	// Second sample at t+6m: now duration has elapsed
+	tgt, _ = s.GetTargetBySlug(ctx, "test-for-dur")
+	e.ProcessResult(ctx, ResultWithTarget{
+		Target:    tgt,
+		Result:    checks.Result{Status: checks.StatusUp, Metrics: map[string]float64{"battery": 5}},
+		CheckedAt: now.Add(6 * time.Minute),
+	})
+
+	incidents2, _ := s.ListIncidents(ctx, store.IncidentFilter{Open: &boolTrue, TargetID: &tgt.ID})
+	hasThreshold := false
+	for _, inc := range incidents2 {
+		if inc.Kind == "threshold" {
+			hasThreshold = true
+		}
+	}
+	if !hasThreshold {
+		t.Error("expected threshold incident after 'for' duration elapsed")
+	}
+}
+
+// TestRuleNotifyRouting verifies bug 6: rule.notify=true notifies even on non-critical targets.
+func TestRuleNotifyRouting(t *testing.T) {
+	s := newTestStore(t)
+	fn := &fakeNotifier{}
+	e := newTestEngine(t, s, fn)
+	ctx := context.Background()
+
+	// Target without "critical" tag
+	tgt := setupTarget(t, s, "test-notify-routing", []string{})
+
+	thresh := 10.0
+	boolT := true
+	rule := &store.Rule{
+		Name: "notify-rule", Selector: []byte(`{"slugs":["test-notify-routing"]}`),
+		Metric: strPtr("battery"), Op: strPtr("<"), Value: &thresh,
+		Severity: "warning", Notify: &boolT, Enabled: true,
+	}
+	s.CreateRule(ctx, rule)
+
+	tgt, _ = s.GetTargetBySlug(ctx, "test-notify-routing")
+	e.ProcessResult(ctx, ResultWithTarget{
+		Target: tgt,
+		Result: checks.Result{
+			Status:  checks.StatusUp,
+			Metrics: map[string]float64{"battery": 5},
+		},
+		CheckedAt: time.Now(),
+	})
+
+	// rule.notify=true → should notify even without critical tag
+	if len(fn.Sent) == 0 {
+		t.Error("expected notification when rule.notify=true, even without critical tag")
+	}
+}
+
+// TestHeartbeatMissedComponentUnknown verifies bug 8: missing component → state=unknown, not down.
+func TestHeartbeatMissedComponentUnknown(t *testing.T) {
+	s := newTestStore(t)
+	fn := &fakeNotifier{}
+	e := newTestEngine(t, s, fn)
+	ctx := context.Background()
+
+	owner, _ := s.GetOwnerBySlug(ctx, "internal")
+
+	// Create heartbeat parent
+	parent := &store.Target{
+		Slug: "hb-parent", Name: "HB Parent", OwnerID: owner.ID, Type: "heartbeat",
+		Tags: []string{"critical"}, IntervalS: 60, TimeoutS: 10,
+		FailThreshold: 1, RecoverThreshold: 1, Enabled: true, State: store.StateUnknown,
+		Config: []byte(`{"expected_interval_s":10,"grace_s":0}`),
+	}
+	s.CreateTarget(ctx, parent)
+
+	// Create heartbeat_component child
+	child := &store.Target{
+		Slug: "hb-comp", Name: "HB Comp", OwnerID: owner.ID, Type: "heartbeat_component",
+		ParentID: &parent.ID, Tags: []string{}, IntervalS: 60, TimeoutS: 10,
+		FailThreshold: 1, RecoverThreshold: 1, Enabled: true, State: store.StateUnknown,
+		Config: []byte(`{"expected_interval_s":10,"grace_s":0}`),
+	}
+	s.CreateTarget(ctx, child)
+
+	// Wait enough time for missed deadline
+	time.Sleep(50 * time.Millisecond)
+	e.ProcessHeartbeatMissed(ctx)
+
+	child, _ = s.GetTargetBySlug(ctx, "hb-comp")
+	if child.State == store.StateDown {
+		t.Error("heartbeat_component with missed heartbeat should be state=unknown, not down")
+	}
+	if child.State != store.StateUnknown {
+		t.Errorf("expected state=unknown for missed component, got %s", child.State)
+	}
+}

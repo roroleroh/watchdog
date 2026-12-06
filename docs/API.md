@@ -4,7 +4,8 @@ Base URL: `https://watchdog-api.ares-studio.net/api/v1`
 
 ## Authentication
 
-All API endpoints (except `/health` and `/metrics`) require a Bearer API key:
+All API endpoints (except `/health`, `/metrics`, and CORS preflights) require a
+Bearer API key:
 
 ```
 Authorization: Bearer <api-key>
@@ -14,6 +15,10 @@ API keys have one of three scopes:
 - `admin` — full access
 - `read` — GET + SSE only
 - `ingest` — ingest endpoint only
+
+`?token=<key>` query-param auth is accepted **only** on `GET /ingest/{slug}` and
+`GET /api/v1/incidents/{id}/ack?token=<token>`. All other endpoints return 401
+if a query-param token is used (use Bearer instead).
 
 Create the first admin key:
 ```bash
@@ -146,6 +151,20 @@ Ops: `< <= > >= == != absent`
 ### `PATCH /api/v1/rules/{id}` — JSON merge patch
 ### `DELETE /api/v1/rules/{id}`
 ### `POST /api/v1/rules/test` — dry-run against recent data
+
+Evaluates a rule definition against stored metrics without creating incidents.
+Returns `matched: [array of target slugs whose recent metrics trigger the rule]`.
+
+```json
+POST /api/v1/rules/test
+{
+  "selector": {"tags": ["env:prod"]},
+  "metric": "battery",
+  "op": "<",
+  "value": 20,
+  "window_s": 300
+}
+```
 
 ---
 

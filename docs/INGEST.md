@@ -228,3 +228,20 @@ If Watchdog does not receive a report within `expected_interval_s + grace_s`:
 - If the target has the `critical` tag, a notification is sent via ntfy
 - Component targets become `unknown` (not `down`) and their alerts are suppressed
   until the parent heartbeat is restored
+
+## Ingest security
+
+The ingest endpoint enforces the following rules:
+
+1. **Type check** — the API key must be bound to a target of type `heartbeat`
+   (or `heartbeat_component`). Sending to any other target type returns 403.
+
+2. **Component validation** — component slugs named in the `components` field
+   must either not exist yet, or exist as a `heartbeat_component` target owned
+   by the same owner as the parent. Attempting to ingest to a slug that belongs
+   to a different owner or type returns 409.
+
+3. **Rate limiting** — each API key is limited to **1 request per 2 seconds**
+   with a burst capacity of 5. Exceeding this returns 429 `Too Many Requests`.
+   Devices should back off and retry after the interval.
+

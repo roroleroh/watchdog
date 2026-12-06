@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -35,6 +36,19 @@ type EventBroadcaster interface {
 	Broadcast(ev *store.Event)
 }
 
+// consecutiveCounters tracks in-memory consecutive up/down counts per target.
+// This avoids relying on the async DB writer for threshold decisions (bug 3c).
+type consecutiveCounters struct {
+	up   int
+	down int
+}
+
+// ruleKey uniquely identifies a (rule, target) pair for per-rule state tracking.
+type ruleKey struct {
+	ruleID   int64
+	targetID int64
+}
+
 // Engine processes check results, drives the state machine, evaluates rules,
 // manages incidents, and routes notifications.
 type Engine struct {
@@ -48,18 +62,27 @@ type Engine struct {
 	mu sync.Mutex
 	// stateHistory tracks recent state transitions per target for flap detection
 	stateHistory map[int64][]time.Time
+	// counters tracks in-memory consecutive up/down counts per target (bug 3c)
+	counters map[int64]*consecutiveCounters
+	// conditionSince tracks when a rule condition first became true per (rule,target) (bug 5)
+	conditionSince map[ruleKey]time.Time
+	// conditionSamples tracks consecutive matching samples per (rule,target) (bug 5)
+	conditionSamples map[ruleKey]int
 }
 
 // New creates a new Engine.
 func New(s *store.DB, n notify.Notifier, log *slog.Logger, apiBase, dashURL string, bc EventBroadcaster) *Engine {
 	return &Engine{
-		store:        s,
-		notifier:     n,
-		log:          log,
-		apiBase:      apiBase,
-		dashURL:      dashURL,
-		broadcast:    bc,
-		stateHistory: make(map[int64][]time.Time),
+		store:            s,
+		notifier:         n,
+		log:              log,
+		apiBase:          apiBase,
+		dashURL:          dashURL,
+		broadcast:        bc,
+		stateHistory:     make(map[int64][]time.Time),
+		counters:         make(map[int64]*consecutiveCounters),
+		conditionSince:   make(map[ruleKey]time.Time),
+		conditionSamples: make(map[ruleKey]int),
 	}
 }
 
@@ -71,7 +94,7 @@ func (e *Engine) ProcessResult(ctx context.Context, r ResultWithTarget) error {
 	newStatus := store.Status(r.Result.Status)
 	now := r.CheckedAt
 
-	// Store the sample
+	// Store the sample and metrics in a single transaction (stub 20)
 	var latMs *float64
 	if r.Result.Latency > 0 {
 		v := float64(r.Result.Latency.Milliseconds())
@@ -88,15 +111,8 @@ func (e *Engine) ProcessResult(ctx context.Context, r ResultWithTarget) error {
 		LatencyMs: latMs,
 		Error:     errStr,
 	}
-	if err := e.store.InsertSample(ctx, sample); err != nil {
-		e.log.Error("insert sample", "target", t.Slug, "err", err)
-	}
-
-	// Store metrics
-	if len(r.Result.Metrics) > 0 {
-		if err := e.store.InsertMetrics(ctx, t.ID, now, r.Result.Metrics); err != nil {
-			e.log.Error("insert metrics", "target", t.Slug, "err", err)
-		}
+	if err := e.store.InsertSampleAndMetrics(ctx, sample, r.Result.Metrics); err != nil {
+		e.log.Error("insert sample+metrics", "target", t.Slug, "err", err)
 	}
 
 	// Ensure Info map is initialized
@@ -115,16 +131,35 @@ func (e *Engine) ProcessResult(ctx context.Context, r ResultWithTarget) error {
 	t.LastResult = json.RawMessage(lastResult)
 	t.LastCheckAt = &now
 
-	// Apply fail/recover thresholds
+	// Update in-memory consecutive counters BEFORE applyThresholds (bug 3c)
+	e.mu.Lock()
+	ctr := e.counters[t.ID]
+	if ctr == nil {
+		ctr = &consecutiveCounters{}
+		e.counters[t.ID] = ctr
+	}
+	switch newStatus {
+	case store.StatusDown:
+		ctr.down++
+		ctr.up = 0
+	case store.StatusUp:
+		ctr.up++
+		ctr.down = 0
+	case store.StatusDegraded:
+		// degraded doesn't count toward down OR up (bug 3b)
+		// leave both counters unchanged — degraded → state degraded immediately
+	}
+	e.mu.Unlock()
+
+	// Apply fail/recover thresholds (uses in-memory counters, not DB)
 	prevState := t.State
-	newState := e.applyThresholds(ctx, t, newStatus, now)
+	newState := e.applyThresholds(t, newStatus)
 
 	// Flap detection
 	if newState != prevState && prevState != store.StateUnknown && prevState != store.StatePaused {
 		e.recordStateChange(t.ID, now)
 		if e.isFlapping(t.ID, now) {
 			newState = store.StateDegraded
-			// Mark flapping in the result info
 			r.Result.Info["flapping"] = true
 		}
 	}
@@ -147,70 +182,75 @@ func (e *Engine) ProcessResult(ctx context.Context, r ResultWithTarget) error {
 		})
 	}
 
+	// Look up owner slug for notification titles
+	ownerSlug := e.ownerSlug(ctx, t.OwnerID)
+
 	// Manage "down" incident
-	if err := e.manageDownIncident(ctx, t, newState, prevState, now); err != nil {
+	if err := e.manageDownIncident(ctx, t, newState, prevState, now, ownerSlug, r.Result); err != nil {
 		e.log.Error("manage down incident", "target", t.Slug, "err", err)
 	}
 
 	// Evaluate rules
-	if err := e.evaluateRules(ctx, t, r, now); err != nil {
+	if err := e.evaluateRules(ctx, t, r, now, ownerSlug); err != nil {
 		e.log.Error("evaluate rules", "target", t.Slug, "err", err)
 	}
 
 	// Cert expiry check (built-in)
-	if err := e.checkCertExpiry(ctx, t, r.Result.Metrics, now); err != nil {
+	if err := e.checkCertExpiry(ctx, t, r.Result.Metrics, now, ownerSlug); err != nil {
 		e.log.Error("check cert expiry", "target", t.Slug, "err", err)
+	}
+
+	// Process child targets if checker returned any (stub 16)
+	if len(r.Result.Children) > 0 {
+		if err := e.processChildren(ctx, t, r.Result.Children, now); err != nil {
+			e.log.Error("process children", "target", t.Slug, "err", err)
+		}
 	}
 
 	return nil
 }
 
-// applyThresholds applies fail/recover thresholds to determine the new state.
-// It reads recent samples to count consecutive failures or successes.
-func (e *Engine) applyThresholds(ctx context.Context, t *store.Target, status store.Status, now time.Time) store.TargetState {
+// ownerSlug looks up the owner's slug for a given owner ID.
+func (e *Engine) ownerSlug(ctx context.Context, ownerID int64) string {
+	o, err := e.store.GetOwner(ctx, ownerID)
+	if err != nil || o == nil {
+		return ""
+	}
+	return o.Slug
+}
+
+// applyThresholds applies fail/recover thresholds using in-memory consecutive counters (bug 3).
+// Degraded status → state degraded (never counts as down).
+// Recovery works from any non-paused state (not just down/degraded).
+func (e *Engine) applyThresholds(t *store.Target, status store.Status) store.TargetState {
 	if t.State == store.StatePaused {
 		return store.StatePaused
 	}
 
-	// Get last N samples to count consecutive results
-	maxN := t.FailThreshold
-	if t.RecoverThreshold > maxN {
-		maxN = t.RecoverThreshold
+	e.mu.Lock()
+	ctr := e.counters[t.ID]
+	if ctr == nil {
+		ctr = &consecutiveCounters{}
+		e.counters[t.ID] = ctr
 	}
-	maxN++ // include current
-
-	samples, err := e.store.GetSamples(ctx, t.ID,
-		now.Add(-time.Duration(maxN*t.IntervalS*2)*time.Second), now)
-	if err != nil || len(samples) == 0 {
-		return statusToState(status)
-	}
-
-	// Count consecutive from the end
-	consecutiveDown := 0
-	consecutiveUp := 0
-	for i := len(samples) - 1; i >= 0; i-- {
-		s := samples[i]
-		if s.Status == store.StatusDown || s.Status == store.StatusDegraded {
-			if consecutiveUp > 0 {
-				break
-			}
-			consecutiveDown++
-		} else if s.Status == store.StatusUp {
-			if consecutiveDown > 0 {
-				break
-			}
-			consecutiveUp++
-		}
-	}
+	down := ctr.down
+	up := ctr.up
+	e.mu.Unlock()
 
 	currentState := t.State
+
 	switch {
-	case consecutiveDown >= t.FailThreshold:
-		return store.StateDown
-	case consecutiveUp >= t.RecoverThreshold && (currentState == store.StateDown || currentState == store.StateDegraded):
-		return store.StateUp
 	case status == store.StatusDegraded:
+		// Degraded result → state degraded immediately (bug 3b)
 		return store.StateDegraded
+	case down >= t.FailThreshold:
+		return store.StateDown
+	case up >= t.RecoverThreshold && currentState != store.StatePaused:
+		// Recovery from any non-paused state (bug 3a)
+		return store.StateUp
+	case currentState == store.StateUnknown:
+		// First result for unknown: reflect the status directly
+		return statusToState(status)
 	default:
 		return currentState
 	}
@@ -257,7 +297,7 @@ func (e *Engine) isFlapping(targetID int64, ts time.Time) bool {
 	return count >= flapThreshold
 }
 
-func (e *Engine) manageDownIncident(ctx context.Context, t *store.Target, newState, prevState store.TargetState, now time.Time) error {
+func (e *Engine) manageDownIncident(ctx context.Context, t *store.Target, newState, prevState store.TargetState, now time.Time, ownerSlug string, result checks.Result) error {
 	isDown := newState == store.StateDown
 	wasDown := prevState == store.StateDown
 
@@ -273,6 +313,9 @@ func (e *Engine) manageDownIncident(ctx context.Context, t *store.Target, newSta
 
 		ackTok, _ := randomToken()
 		msg := fmt.Sprintf("%s is down", t.Name)
+		if result.Error != "" {
+			msg = result.Error
+		}
 		inc = &store.Incident{
 			TargetID: t.ID, Kind: "down", Severity: "critical",
 			OpenedAt: now, Message: msg, AckToken: &ackTok,
@@ -291,9 +334,9 @@ func (e *Engine) manageDownIncident(ctx context.Context, t *store.Target, newSta
 			"incident_id": inc.ID, "kind": "down", "severity": "critical",
 		})
 
-		// Notify if appropriate
-		if e.shouldNotify(ctx, t, inc, now) {
-			e.sendIncidentNotification(ctx, t, inc, "down", now)
+		// Notify if appropriate (bug 6): notify if not suppressed/maintenance AND target has critical tag
+		if !e.isSuppressedOrMaintenance(ctx, t, inc, now) && t.HasTag("critical") {
+			e.sendIncidentNotification(ctx, t, inc, ownerSlug, result.Metrics, now, false)
 		}
 	} else if !isDown && wasDown {
 		// Close the open incident
@@ -309,12 +352,29 @@ func (e *Engine) manageDownIncident(ctx context.Context, t *store.Target, newSta
 		})
 
 		// Recovery notification
-		if inc.Notified {
+		if inc.Notified && !e.isSuppressedOrMaintenance(ctx, t, inc, now) {
 			e.sendRecoveryNotification(ctx, t, inc, now)
 		}
 	}
 
 	return nil
+}
+
+// isSuppressedOrMaintenance returns true if the incident should be suppressed (bug 6).
+func (e *Engine) isSuppressedOrMaintenance(ctx context.Context, t *store.Target, inc *store.Incident, now time.Time) bool {
+	if inc.SuppressedByTargetID != nil {
+		return true
+	}
+	// Check maintenance windows
+	windows, err := e.store.ActiveMaintenance(ctx, now)
+	if err == nil {
+		for _, w := range windows {
+			if maintenanceMatchesTarget(w, t) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // findSuppressor checks if any ancestor target is down.
@@ -338,24 +398,8 @@ func (e *Engine) findSuppressor(ctx context.Context, t *store.Target) *store.Tar
 	return nil
 }
 
-func (e *Engine) shouldNotify(ctx context.Context, t *store.Target, inc *store.Incident, now time.Time) bool {
-	if inc.SuppressedByTargetID != nil {
-		return false
-	}
-	// Check maintenance windows
-	windows, err := e.store.ActiveMaintenance(ctx, now)
-	if err == nil {
-		for _, w := range windows {
-			if maintenanceMatchesTarget(w, t) {
-				return false
-			}
-		}
-	}
-	// notify if target has critical tag
-	return t.HasTag("critical")
-}
-
-func (e *Engine) sendIncidentNotification(ctx context.Context, t *store.Target, inc *store.Incident, kind string, now time.Time) {
+// sendIncidentNotification sends a new incident notification with proper content (bug 7).
+func (e *Engine) sendIncidentNotification(ctx context.Context, t *store.Target, inc *store.Incident, ownerSlug string, metrics map[string]float64, now time.Time, isReminder bool) {
 	if e.notifier == nil {
 		return
 	}
@@ -365,17 +409,14 @@ func (e *Engine) sendIncidentNotification(ctx context.Context, t *store.Target, 
 		ackURL = e.apiBase + "/api/v1/incidents/" + strconv.FormatInt(inc.ID, 10) + "/ack?token=" + *inc.AckToken
 	}
 
-	title := fmt.Sprintf("DOWN · %s", t.Slug)
-	body := inc.Message
-	if inc.SuppressedByTargetID != nil {
-		return // suppressed
-	}
+	// Build notification title and priority by kind/severity (bug 7)
+	title, body, priority, tags := e.buildNotification(t, inc, ownerSlug, metrics, now, isReminder)
 
 	n := notify.Notification{
 		Title:      title,
 		Body:       body,
-		Priority:   5,
-		Tags:       []string{"rotating_light"},
+		Priority:   priority,
+		Tags:       tags,
 		ClickURL:   e.dashURL + "/targets/" + t.Slug,
 		AckURL:     ackURL,
 		IncidentID: inc.ID,
@@ -391,6 +432,74 @@ func (e *Engine) sendIncidentNotification(ctx context.Context, t *store.Target, 
 	e.store.UpdateIncidentNotified(ctx, inc.ID, true, now) //nolint:errcheck
 	inc.Notified = true
 	inc.LastNotifiedAt = &now
+}
+
+// buildNotification constructs the notification title, body, priority and tags (bug 7).
+func (e *Engine) buildNotification(t *store.Target, inc *store.Incident, ownerSlug string, metrics map[string]float64, now time.Time, isReminder bool) (title, body string, priority int, tags []string) {
+	slugOwner := t.Slug
+	if ownerSlug != "" {
+		slugOwner = t.Slug + " (" + ownerSlug + ")"
+	}
+
+	switch inc.Kind {
+	case "cert":
+		daysLeft := 0.0
+		if v, ok := metrics["cert_days_left"]; ok {
+			daysLeft = v
+		}
+		title = fmt.Sprintf("CERT · %s expires in %.0fd", t.Slug, daysLeft)
+		body = inc.Message
+		priority = 4
+		if inc.Severity == "critical" {
+			priority = 5
+		}
+		tags = []string{"lock"}
+
+	case "heartbeat_missed":
+		if inc.Severity == "critical" {
+			title = fmt.Sprintf("DOWN · %s", slugOwner)
+			priority = 5
+			tags = []string{"rotating_light"}
+		} else {
+			title = fmt.Sprintf("WARN · %s", t.Slug)
+			priority = 4
+			tags = []string{"warning"}
+		}
+		body = inc.Message
+
+	default: // "down", "threshold"
+		if inc.Severity == "warning" {
+			title = fmt.Sprintf("WARN · %s", t.Slug)
+			if ownerSlug != "" {
+				title = fmt.Sprintf("WARN · %s (%s)", t.Slug, ownerSlug)
+			}
+			priority = 4
+			tags = []string{"warning"}
+		} else {
+			title = fmt.Sprintf("DOWN · %s", slugOwner)
+			priority = 5
+			tags = []string{"rotating_light"}
+		}
+		body = inc.Message
+	}
+
+	// Add key metrics to body
+	if len(metrics) > 0 {
+		if v, ok := metrics["latency_ms"]; ok {
+			body += fmt.Sprintf(" [latency=%.0fms]", v)
+		}
+		if v, ok := metrics["status_code"]; ok {
+			body += fmt.Sprintf(" [status=%d]", int(v))
+		}
+	}
+
+	// Reminders prefix with "STILL" and duration (bug 7)
+	if isReminder {
+		dur := now.Sub(inc.OpenedAt).Round(time.Minute)
+		title = "STILL " + title + " (" + dur.String() + ")"
+	}
+
+	return title, body, priority, tags
 }
 
 func (e *Engine) sendRecoveryNotification(ctx context.Context, t *store.Target, inc *store.Incident, now time.Time) {
@@ -417,7 +526,7 @@ func (e *Engine) sendRecoveryNotification(ctx context.Context, t *store.Target, 
 	}
 }
 
-func (e *Engine) checkCertExpiry(ctx context.Context, t *store.Target, metrics map[string]float64, now time.Time) error {
+func (e *Engine) checkCertExpiry(ctx context.Context, t *store.Target, metrics map[string]float64, now time.Time, ownerSlug string) error {
 	daysLeft, ok := metrics["cert_days_left"]
 	if !ok {
 		return nil
@@ -458,10 +567,13 @@ func (e *Engine) checkCertExpiry(ctx context.Context, t *store.Target, metrics m
 	}
 
 	ackTok, _ := randomToken()
-	msg := fmt.Sprintf("TLS certificate expires in %.0f days (%.0f days)", daysLeft, daysLeft)
+	msg := fmt.Sprintf("TLS certificate expires in %.0f days", daysLeft)
 	newInc := &store.Incident{
 		TargetID: t.ID, Kind: kind, Severity: severity,
 		OpenedAt: now, Message: msg, AckToken: &ackTok,
+	}
+	if suppressedBy := e.findSuppressor(ctx, t); suppressedBy != nil {
+		newInc.SuppressedByTargetID = &suppressedBy.ID
 	}
 	if err := e.store.CreateIncident(ctx, newInc); err != nil {
 		return err
@@ -469,8 +581,9 @@ func (e *Engine) checkCertExpiry(ctx context.Context, t *store.Target, metrics m
 	e.emitEvent(ctx, "incident_open", t.ID, map[string]any{
 		"incident_id": newInc.ID, "kind": kind, "severity": severity,
 	})
-	if t.HasTag("critical") {
-		e.sendIncidentNotification(ctx, t, newInc, kind, now)
+	// Cert incidents: notify if not suppressed/maintenance AND target has critical tag (bug 6)
+	if !e.isSuppressedOrMaintenance(ctx, t, newInc, now) && t.HasTag("critical") {
+		e.sendIncidentNotification(ctx, t, newInc, ownerSlug, metrics, now, false)
 	}
 	return nil
 }
@@ -485,7 +598,7 @@ type RuleSelector struct {
 }
 
 // evaluateRules evaluates all enabled rules against the current target's result.
-func (e *Engine) evaluateRules(ctx context.Context, t *store.Target, r ResultWithTarget, now time.Time) error {
+func (e *Engine) evaluateRules(ctx context.Context, t *store.Target, r ResultWithTarget, now time.Time, ownerSlug string) error {
 	rules, err := e.store.ListRules(ctx)
 	if err != nil {
 		return err
@@ -507,7 +620,7 @@ func (e *Engine) evaluateRules(ctx context.Context, t *store.Target, r ResultWit
 		if rule.Metric == nil || rule.Op == nil {
 			continue
 		}
-		if err := e.evaluateRule(ctx, rule, t, r, now); err != nil {
+		if err := e.evaluateRule(ctx, rule, t, r, now, ownerSlug); err != nil {
 			e.log.Error("evaluate rule", "rule", rule.ID, "target", t.Slug, "err", err)
 		}
 	}
@@ -562,26 +675,17 @@ func (e *Engine) ruleMatchesTarget(rule *store.Rule, t *store.Target, ownerSlugs
 	return false
 }
 
-func (e *Engine) evaluateRule(ctx context.Context, rule *store.Rule, t *store.Target, r ResultWithTarget, now time.Time) error {
+func (e *Engine) evaluateRule(ctx context.Context, rule *store.Rule, t *store.Target, r ResultWithTarget, now time.Time, ownerSlug string) error {
 	metric := *rule.Metric
 	op := *rule.Op
+	rk := ruleKey{ruleID: rule.ID, targetID: t.ID}
 
 	var metricVal float64
 	var metricPresent bool
 
 	if op == "absent" {
-		// Check if metric has been absent for the duration
-		if rule.ForDur != nil {
-			dur, err := time.ParseDuration(*rule.ForDur)
-			if err != nil {
-				return err
-			}
-			rows, err := e.store.GetMetrics(ctx, t.ID, []string{metric}, now.Add(-dur), now)
-			if err != nil {
-				return err
-			}
-			metricPresent = len(rows) > 0
-		}
+		// metric is absent if it was not in the last result
+		_, metricPresent = r.Result.Metrics[metric]
 	} else {
 		metricVal, metricPresent = r.Result.Metrics[metric]
 		if !metricPresent {
@@ -608,31 +712,44 @@ func (e *Engine) evaluateRule(ctx context.Context, rule *store.Rule, t *store.Ta
 		triggered = !metricPresent
 	}
 
-	// Check "for" duration or samples threshold
-	if triggered && rule.ForDur != nil {
+	// Apply "for" duration gate (bug 5): track condition_since, trigger only after for has elapsed
+	if rule.ForDur != nil {
 		dur, err := time.ParseDuration(*rule.ForDur)
 		if err != nil {
-			return err
+			return fmt.Errorf("parse for duration %q: %w", *rule.ForDur, err)
 		}
-		// Check if condition has held for the duration
-		rows, err := e.store.GetMetrics(ctx, t.ID, []string{metric}, now.Add(-dur), now)
-		if err != nil {
-			return err
-		}
-		allTriggered := true
-		for _, row := range rows {
-			if !evalOp(op, row.Value, rule.Value) {
-				allTriggered = false
-				break
+		e.mu.Lock()
+		if triggered {
+			if _, ok := e.conditionSince[rk]; !ok {
+				e.conditionSince[rk] = now
 			}
+			since := e.conditionSince[rk]
+			e.mu.Unlock()
+			triggered = now.Sub(since) >= dur
+		} else {
+			delete(e.conditionSince, rk)
+			e.mu.Unlock()
 		}
-		triggered = allTriggered && len(rows) > 0
+	}
+
+	// Apply "samples" count gate (bug 5): N consecutive matching results
+	if rule.Samples != nil && *rule.Samples > 0 {
+		e.mu.Lock()
+		if triggered {
+			e.conditionSamples[rk]++
+			n := e.conditionSamples[rk]
+			e.mu.Unlock()
+			triggered = n >= *rule.Samples
+		} else {
+			e.conditionSamples[rk] = 0
+			e.mu.Unlock()
+		}
 	}
 
 	kindStr := "threshold"
 
-	// Find or create incident
-	existingInc, err := e.store.GetOpenIncident(ctx, t.ID, kindStr)
+	// Find or create incident — keyed by (target_id, rule_id), not just (target, kind) (bug 4)
+	existingInc, err := e.store.GetOpenIncidentForRule(ctx, t.ID, rule.ID)
 	if err != nil {
 		return err
 	}
@@ -657,15 +774,15 @@ func (e *Engine) evaluateRule(ctx context.Context, rule *store.Rule, t *store.Ta
 			"incident_id": inc.ID, "kind": kindStr, "rule_id": rule.ID,
 		})
 
-		// Notify routing: target critical tag OR rule.notify == true, AND rule.notify != false
+		// Routing (bug 6): notify if rule.notify=true OR target has "critical" tag, AND not suppressed/maintenance
 		shouldNotify := false
 		if rule.Notify == nil {
 			shouldNotify = t.HasTag("critical")
 		} else {
 			shouldNotify = *rule.Notify
 		}
-		if shouldNotify && e.shouldNotify(ctx, t, inc, now) {
-			e.sendIncidentNotification(ctx, t, inc, kindStr, now)
+		if shouldNotify && !e.isSuppressedOrMaintenance(ctx, t, inc, now) {
+			e.sendIncidentNotification(ctx, t, inc, ownerSlug, r.Result.Metrics, now, false)
 		}
 	} else if existingInc != nil {
 		// Condition cleared
@@ -675,9 +792,14 @@ func (e *Engine) evaluateRule(ctx context.Context, rule *store.Rule, t *store.Ta
 		e.emitEvent(ctx, "incident_close", t.ID, map[string]any{
 			"incident_id": existingInc.ID, "kind": kindStr,
 		})
-		if existingInc.Notified {
+		if existingInc.Notified && !e.isSuppressedOrMaintenance(ctx, t, existingInc, now) {
 			e.sendRecoveryNotification(ctx, t, existingInc, now)
 		}
+		// Reset condition tracking on clear
+		e.mu.Lock()
+		delete(e.conditionSince, rk)
+		delete(e.conditionSamples, rk)
+		e.mu.Unlock()
 	}
 
 	return nil
@@ -715,20 +837,43 @@ func (e *Engine) SendReminders(ctx context.Context, reminderEvery time.Duration)
 		if err != nil || target == nil {
 			continue
 		}
-		if !e.shouldNotify(ctx, target, inc, now) {
-			continue
+		ownerSlug := e.ownerSlug(ctx, target.OwnerID)
+		if !e.isSuppressedOrMaintenance(ctx, target, inc, now) {
+			// Routing: notify if rule.notify=true OR target has critical tag
+			shouldNotify := target.HasTag("critical")
+			if inc.RuleID != nil {
+				rule, _ := e.store.GetRule(ctx, *inc.RuleID)
+				if rule != nil && rule.Notify != nil {
+					shouldNotify = *rule.Notify
+				}
+			}
+			if shouldNotify {
+				e.sendIncidentNotification(ctx, target, inc, ownerSlug, nil, now, true)
+			}
 		}
-		e.sendIncidentNotification(ctx, target, inc, "reminder", now)
 	}
 	return nil
 }
 
 // ProcessHeartbeatMissed checks for missed heartbeats and opens incidents.
+// It processes parents before children (sorted by depth) so components of a
+// missing parent are suppressed (bug 8). Missing components are set to unknown
+// (not down), per spec.
 func (e *Engine) ProcessHeartbeatMissed(ctx context.Context) error {
 	targets, err := e.store.ListTargets(ctx, store.TargetFilter{Enabled: boolPtr(true)})
 	if err != nil {
 		return err
 	}
+
+	// Sort by depth: targets with no parent first, then increasing depth (bug 8)
+	targetMap := make(map[int64]*store.Target)
+	for _, t := range targets {
+		targetMap[t.ID] = t
+	}
+	sort.Slice(targets, func(i, j int) bool {
+		return depthOf(targets[i], targetMap) < depthOf(targets[j], targetMap)
+	})
+
 	now := time.Now().UTC()
 	for _, t := range targets {
 		if t.Type != "heartbeat" && t.Type != "heartbeat_component" {
@@ -755,24 +900,138 @@ func (e *Engine) ProcessHeartbeatMissed(ctx context.Context) error {
 			inc, _ := e.store.GetOpenIncident(ctx, t.ID, "heartbeat_missed")
 			if inc == nil {
 				ackTok, _ := randomToken()
-				msg := fmt.Sprintf("%s has not reported in %s", t.Name, now.Sub(*safeTime(t.LastCheckAt)).Round(time.Second))
+				since := safeTime(t.LastCheckAt)
+				msg := fmt.Sprintf("%s has not reported in %s", t.Name, now.Sub(*since).Round(time.Second))
 				newInc := &store.Incident{
 					TargetID: t.ID, Kind: "heartbeat_missed", Severity: "critical",
 					OpenedAt: now, Message: msg, AckToken: &ackTok,
 				}
+				// Check parent suppression before creating
 				if suppressedBy := e.findSuppressor(ctx, t); suppressedBy != nil {
 					newInc.SuppressedByTargetID = &suppressedBy.ID
 				}
 				e.store.CreateIncident(ctx, newInc) //nolint:errcheck
-				if newInc.SuppressedByTargetID == nil && t.HasTag("critical") {
-					e.sendIncidentNotification(ctx, t, newInc, "heartbeat_missed", now)
-				}
 
-				// Update target state
-				t.State = store.StateDown
+				// Update target state: components → unknown (not down); parent heartbeats → down (bug 8)
+				if t.Type == "heartbeat_component" {
+					t.State = store.StateUnknown
+				} else {
+					t.State = store.StateDown
+				}
+				t.StateSince = &now
+				e.store.UpdateTarget(ctx, t) //nolint:errcheck
+
+				// Notify through suppression+maintenance path (bug 8, bug 6)
+				ownerSlug := e.ownerSlug(ctx, t.OwnerID)
+				if !e.isSuppressedOrMaintenance(ctx, t, newInc, now) && t.HasTag("critical") {
+					e.sendIncidentNotification(ctx, t, newInc, ownerSlug, nil, now, false)
+				}
+			}
+		} else {
+			// Target is reporting — close any open heartbeat_missed incident
+			inc, _ := e.store.GetOpenIncident(ctx, t.ID, "heartbeat_missed")
+			if inc != nil {
+				e.store.CloseIncident(ctx, inc.ID, now) //nolint:errcheck
+				// Recovery notification if it was notified
+				if inc.Notified {
+					e.sendRecoveryNotification(ctx, t, inc, now)
+				}
+				// Reset state to up
+				t.State = store.StateUp
 				t.StateSince = &now
 				e.store.UpdateTarget(ctx, t) //nolint:errcheck
 			}
+		}
+	}
+	return nil
+}
+
+// depthOf returns the depth of a target in the parent chain.
+func depthOf(t *store.Target, m map[int64]*store.Target) int {
+	depth := 0
+	current := t
+	for current.ParentID != nil {
+		parent, ok := m[*current.ParentID]
+		if !ok {
+			break
+		}
+		depth++
+		current = parent
+	}
+	return depth
+}
+
+// processChildren upserts child targets returned by a checker and runs ProcessResult on each (stub 16).
+func (e *Engine) processChildren(ctx context.Context, parent *store.Target, children map[string]checks.ChildResult, now time.Time) error {
+	// Collect all existing children of this parent
+	existing, err := e.store.ListTargets(ctx, store.TargetFilter{ParentID: &parent.ID})
+	if err != nil {
+		return err
+	}
+	existingSlugMap := make(map[string]*store.Target)
+	for _, t := range existing {
+		existingSlugMap[t.Slug] = t
+	}
+
+	seenSlugs := make(map[string]bool)
+	for slug, childResult := range children {
+		seenSlugs[slug] = true
+		childTarget, exists := existingSlugMap[slug]
+		if !exists {
+			// Auto-create child target
+			childTarget = &store.Target{
+				Slug:             slug,
+				Name:             childResult.Name,
+				OwnerID:          parent.OwnerID,
+				Type:             parent.Type + "_server",
+				ParentID:         &parent.ID,
+				Tags:             parent.Tags,
+				IntervalS:        parent.IntervalS,
+				TimeoutS:         parent.TimeoutS,
+				FailThreshold:    parent.FailThreshold,
+				RecoverThreshold: parent.RecoverThreshold,
+				Enabled:          true,
+				State:            store.StateUnknown,
+				Config:           json.RawMessage("{}"),
+			}
+			if childResult.Name == "" {
+				childTarget.Name = slug
+			}
+			if err := e.store.CreateTarget(ctx, childTarget); err != nil {
+				e.log.Error("create child target", "slug", slug, "err", err)
+				continue
+			}
+		} else if childResult.Name != "" && childTarget.Name != childResult.Name {
+			childTarget.Name = childResult.Name
+			e.store.UpdateTarget(ctx, childTarget) //nolint:errcheck
+		}
+
+		// Run ProcessResult for the child
+		childInfo := childResult.Info
+		if childInfo == nil {
+			childInfo = make(map[string]any)
+		}
+		rr := ResultWithTarget{
+			Target: childTarget,
+			Result: checks.Result{
+				Status:  childResult.Status,
+				Metrics: childResult.Metrics,
+				Info:    childInfo,
+			},
+			CheckedAt: now,
+		}
+		if err := e.ProcessResult(ctx, rr); err != nil {
+			e.log.Error("process child result", "slug", slug, "err", err)
+		}
+	}
+
+	// Mark disappeared servers as paused (bug 16)
+	for slug, childTarget := range existingSlugMap {
+		if !seenSlugs[slug] && childTarget.State != store.StatePaused {
+			childTarget.State = store.StatePaused
+			t := now
+			childTarget.StateSince = &t
+			e.store.UpdateTarget(ctx, childTarget) //nolint:errcheck
 		}
 	}
 	return nil

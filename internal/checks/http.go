@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -21,6 +22,8 @@ type HTTPConfig struct {
 	ExpectStatus       []any             `json:"expect_status"` // ints or "2xx" etc.
 	Keyword            string            `json:"keyword"`
 	KeywordAbsent      string            `json:"keyword_absent"`
+	JSONPath           string            `json:"json_path"`        // dotted path, e.g. "data.0.status"
+	JSONPathExpect     string            `json:"json_path_expect"` // expected string value
 	FollowRedirects    bool              `json:"follow_redirects"`
 	MaxRedirects       int               `json:"max_redirects"`
 	InsecureSkipVerify bool              `json:"insecure_skip_verify"`
@@ -169,6 +172,16 @@ func (h *httpChecker) Check(ctx context.Context, t Target) Result {
 		status = StatusDown
 		errMsg = fmt.Sprintf("keyword_absent %q found in body", cfg.KeywordAbsent)
 	}
+	if cfg.JSONPath != "" {
+		val, err := jsonPathExtract(bodyBytes, cfg.JSONPath)
+		if err != nil {
+			status = StatusDown
+			errMsg = fmt.Sprintf("json_path %q: %v", cfg.JSONPath, err)
+		} else if cfg.JSONPathExpect != "" && val != cfg.JSONPathExpect {
+			status = StatusDown
+			errMsg = fmt.Sprintf("json_path %q: got %q, expected %q", cfg.JSONPath, val, cfg.JSONPathExpect)
+		}
+	}
 	if !expectedOk && errMsg == "" {
 		errMsg = fmt.Sprintf("unexpected status %d", resp.StatusCode)
 	}
@@ -224,6 +237,49 @@ func (h *httpChecker) Check(ctx context.Context, t Target) Result {
 		Error:   errMsg,
 		Metrics: metrics,
 		Info:    info,
+	}
+}
+
+// jsonPathExtract traverses a JSON value using a dotted path like "a.b.0.c".
+// It returns the value at that path as a string.
+func jsonPathExtract(data []byte, path string) (string, error) {
+	var root any
+	if err := json.Unmarshal(data, &root); err != nil {
+		return "", fmt.Errorf("invalid JSON: %w", err)
+	}
+	parts := strings.Split(path, ".")
+	cur := root
+	for _, part := range parts {
+		switch node := cur.(type) {
+		case map[string]any:
+			v, ok := node[part]
+			if !ok {
+				return "", fmt.Errorf("key %q not found", part)
+			}
+			cur = v
+		case []any:
+			idx, err := strconv.Atoi(part)
+			if err != nil || idx < 0 || idx >= len(node) {
+				return "", fmt.Errorf("index %q out of range (len=%d)", part, len(node))
+			}
+			cur = node[idx]
+		default:
+			return "", fmt.Errorf("cannot traverse into %T at %q", cur, part)
+		}
+	}
+	switch v := cur.(type) {
+	case string:
+		return v, nil
+	case float64:
+		s := strconv.FormatFloat(v, 'f', -1, 64)
+		return s, nil
+	case bool:
+		return strconv.FormatBool(v), nil
+	case nil:
+		return "null", nil
+	default:
+		b, _ := json.Marshal(v)
+		return string(b), nil
 	}
 }
 

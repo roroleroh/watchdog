@@ -25,15 +25,12 @@ The spec says ">N state changes in 15 min → degraded". N is set to 5
 
 ## 4. Pterodactyl per-server child targets
 
-The spec says the panel target "auto-creates/updates child targets on each run".
-The current implementation does the auto-creation in the ingest handler (for
-heartbeats) and partially in the Pterodactyl checker. Full auto-creation of
-Pterodactyl child targets from the checker is stubbed — the checker returns the
-panel status and server states in the Info map, but doesn't call back into the
-store to auto-create children (the checker interface doesn't have store access).
-To implement this fully, the engine/scheduler layer would need to intercept
-Pterodactyl results and create/update child targets. This is noted as a
-follow-up.
+The checker populates `Result.Children` (a `map[string]ChildResult`, keyed
+`ptero-<identifier>`) with per-server metrics: `cpu_pct`, `mem_bytes`,
+`disk_bytes`, `net_rx_bytes`, `net_tx_bytes`, `uptime_s`. The engine's
+`processChildren()` method upserts a `pterodactyl_server` child target for each
+entry, runs `ProcessResult` on it, and marks disappeared servers as paused.
+Child status: online→up, offline/stopping→down, starting→degraded.
 
 ## 5. Rollup job runs in-process
 
@@ -43,10 +40,10 @@ This keeps the deployment simple.
 
 ## 6. 5m→1h rollup
 
-The spec mentions rollups_5m → rollups_1h but doesn't describe the second-stage
-rollup. `RunRollup5m` aggregates raw→5m. A corresponding `RunRollup1h` would
-aggregate 5m→1h but is stubbed as selecting from rollups_5m (identical query
-shape). This can be trivially added.
+`RunRollup5m` aggregates raw samples → 5m buckets. `RunRollup1h` aggregates
+5m→1h with weighted-average latency and summed counts; it is wired into the
+same hourly ticker as the retention job. `GetUptime()` uses `rollups_1h` for
+windows > 7 days (fields `up_count` / `total_count`).
 
 ## 7. GOMEMLIMIT
 
@@ -89,7 +86,56 @@ Then add the token to `/etc/watchdog/config.yaml` under `ntfy.token`.
 
 ## 12. `rules/test` endpoint
 
-The spec says `POST /rules/test` does a "dry-run against recent data". The
-current implementation returns an empty matched list as a stub. Full dry-run
-evaluation would load recent metric data and run the rule selector against it.
-Noted as a follow-up.
+`POST /rules/test` now does a real dry-run: it iterates all enabled targets,
+calls `GetMetrics` for the configured window, and evaluates the rule `op`
+against those metrics. Matching targets are returned in `matched`. No incidents
+or notifications are created.
+
+## 13. In-memory consecutive counters for threshold state machine
+
+Threshold up/down consecutive counters are kept in memory on the Engine
+(`counters map[int64]*consecutiveCounters`), not read back from the DB. This
+avoids a potential race where the async store writer hasn't flushed the latest
+sample by the time `applyThresholds` runs.
+
+## 14. Rule incidents keyed by (target_id, rule_id)
+
+Each rule has its own open incident via `GetOpenIncidentForRule(targetID, ruleID)`.
+This prevents Rule1's open incident from being found when evaluating Rule2 on
+the same target.
+
+## 15. `for` duration gate
+
+`conditionSince map[ruleKey]time.Time` records when a threshold condition first
+became true. The incident is opened only after `now - conditionSince >= rule.For`.
+The map is kept in memory on the Engine alongside `conditionSamples` for the
+`samples: N` consecutive-match gate.
+
+## 16. CORS preflight before auth
+
+`ServeHTTP` returns a 200 response with CORS headers for OPTIONS requests before
+auth runs, so browsers do not receive a 401 on preflight.
+
+## 17. `?token=` restricted to ingest GET and ack
+
+`authenticate()` accepts Bearer tokens only. `authenticateToken()` additionally
+accepts `?token=` and is used only on `GET /ingest/{slug}` and `GET /ack/{token}`.
+All other endpoints reject query-param auth to avoid token leakage in logs.
+
+## 18. `watchdog notify` subcommand
+
+`deploy/update.sh` calls `watchdog notify --title ... --message ... --priority N`
+instead of raw curl, so ntfy credentials are read from `/etc/watchdog/config.yaml`
+by the binary and never appear in the script or process table.
+
+## 19. Atomic binary install
+
+`update.sh` writes the downloaded binary to a `.tmp.PID` file on the same
+filesystem as the install directory, then renames it with `mv -f`. This avoids
+a window where the binary is partially written.
+
+## 20. Bad versions tracking
+
+`update.sh` records the version tag in `/var/lib/watchdog/bad_versions` when a
+health check fails after upgrade. Future invocations skip that version
+immediately, preventing a retry loop against a known-broken release.

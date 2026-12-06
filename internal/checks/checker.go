@@ -30,13 +30,22 @@ func (s Status) String() string {
 	}
 }
 
-// Result is what a Checker returns.
-type Result struct {
+// ChildResult holds the result for a child target produced by a checker (e.g. a pterodactyl server).
+type ChildResult struct {
 	Status  Status
-	Latency time.Duration
-	Error   string
 	Metrics map[string]float64
 	Info    map[string]any
+	Name    string // display name if different from slug
+}
+
+// Result is what a Checker returns.
+type Result struct {
+	Status   Status
+	Latency  time.Duration
+	Error    string
+	Metrics  map[string]float64
+	Info     map[string]any
+	Children map[string]ChildResult // slug → child result (optional, for multi-target checkers)
 }
 
 // Target is the minimal target info passed to a Checker.

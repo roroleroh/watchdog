@@ -22,6 +22,55 @@ import (
 	"github.com/roroleroh/watchdog/internal/store"
 )
 
+// ingestRateLimiter is a per-key token bucket for rate limiting ingest (bug 2).
+// 1 req/2s with burst of 5.
+type ingestRateLimiter struct {
+	mu     sync.Mutex
+	tokens map[int64]float64
+	last   map[int64]time.Time
+}
+
+const (
+	ingestRatePerSec = 0.5 // 1 req/2s
+	ingestBurst      = 5.0
+)
+
+func newIngestRateLimiter() *ingestRateLimiter {
+	return &ingestRateLimiter{
+		tokens: make(map[int64]float64),
+		last:   make(map[int64]time.Time),
+	}
+}
+
+// allow returns true if the key is allowed to make a request.
+func (r *ingestRateLimiter) allow(keyID int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	last, ok := r.last[keyID]
+	tokens := r.tokens[keyID]
+	if !ok {
+		tokens = ingestBurst
+	} else {
+		elapsed := now.Sub(last).Seconds()
+		tokens = min64(tokens+elapsed*ingestRatePerSec, ingestBurst)
+	}
+	r.last[keyID] = now
+	if tokens < 1.0 {
+		r.tokens[keyID] = tokens
+		return false
+	}
+	r.tokens[keyID] = tokens - 1.0
+	return true
+}
+
+func min64(a, b float64) float64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
 var version = "dev"
 
 // SetVersion sets the application version for the /health endpoint.
@@ -50,7 +99,8 @@ type Server struct {
 	startTime time.Time
 	mux       *http.ServeMux
 
-	sseHub *SSEHub
+	sseHub    *SSEHub
+	ingestRLi *ingestRateLimiter
 }
 
 // New creates a new API Server and registers all routes.
@@ -65,13 +115,21 @@ func New(s *store.DB, cfg *config.Config, reg *checks.Registry, sched SchedulerI
 		startTime: time.Now(),
 		mux:       http.NewServeMux(),
 		sseHub:    NewSSEHub(),
+		ingestRLi: newIngestRateLimiter(),
 	}
 	srv.registerRoutes()
 	return srv
 }
 
 // ServeHTTP implements http.Handler.
+// OPTIONS preflights are handled here before any auth check (bug 9).
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "OPTIONS" {
+		s.setCORSHeaders(w, r)
+		w.Header().Set("Access-Control-Max-Age", "86400")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -164,12 +222,8 @@ func (s *Server) auth(requiredScope string, next http.HandlerFunc) http.HandlerF
 			s.writeError(w, http.StatusForbidden, "forbidden", "insufficient scope")
 			return
 		}
-		// CORS
+		// CORS headers for authenticated requests
 		s.setCORSHeaders(w, r)
-		if r.Method == "OPTIONS" {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
 		ctx := context.WithValue(r.Context(), ctxKeyAPIKey{}, key)
 		next(w, r.WithContext(ctx))
 	}
@@ -178,7 +232,32 @@ func (s *Server) auth(requiredScope string, next http.HandlerFunc) http.HandlerF
 type ctxKeyAPIKey struct{}
 
 func (s *Server) authenticate(r *http.Request) (*store.APIKey, error) {
-	// Try Authorization: Bearer header
+	// Only accept Authorization: Bearer header (bug 10: ?token= is restricted to specific endpoints)
+	auth := r.Header.Get("Authorization")
+	rawKey := ""
+	if strings.HasPrefix(auth, "Bearer ") {
+		rawKey = strings.TrimPrefix(auth, "Bearer ")
+	}
+	if rawKey == "" {
+		return nil, fmt.Errorf("missing API key")
+	}
+
+	hash := hashKey(rawKey)
+	key, err := s.store.GetAPIKeyByHash(r.Context(), hash)
+	if err != nil {
+		return nil, err
+	}
+	if key == nil {
+		return nil, fmt.Errorf("invalid API key")
+	}
+	// Touch last_used_at asynchronously
+	go s.store.TouchAPIKey(context.Background(), key.ID) //nolint:errcheck
+	return key, nil
+}
+
+// authenticateToken accepts a raw token from the Authorization header OR the ?token= query param.
+// This is intentionally only used on endpoints where token-in-URL is safe (ack, ingest GET).
+func (s *Server) authenticateToken(r *http.Request) (*store.APIKey, error) {
 	auth := r.Header.Get("Authorization")
 	rawKey := ""
 	if strings.HasPrefix(auth, "Bearer ") {
@@ -198,7 +277,6 @@ func (s *Server) authenticate(r *http.Request) (*store.APIKey, error) {
 	if key == nil {
 		return nil, fmt.Errorf("invalid API key")
 	}
-	// Touch last_used_at asynchronously
 	go s.store.TouchAPIKey(context.Background(), key.ID) //nolint:errcheck
 	return key, nil
 }
@@ -924,13 +1002,114 @@ func (s *Server) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTestRule(w http.ResponseWriter, r *http.Request) {
-	// Dry-run rule evaluation against recent data — return matching targets
+	// Real dry-run rule evaluation against recent stored metrics (stub 19)
 	var body map[string]json.RawMessage
 	if err := s.readJSON(r, &body); err != nil {
 		s.writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
-	s.writeJSON(w, http.StatusOK, map[string]interface{}{"matched": []interface{}{}})
+
+	rule := &store.Rule{Severity: "warning", Enabled: true}
+	if v, ok := body["metric"]; ok {
+		var m string
+		if json.Unmarshal(v, &m) == nil {
+			rule.Metric = &m
+		}
+	}
+	if v, ok := body["op"]; ok {
+		var op string
+		if json.Unmarshal(v, &op) == nil {
+			rule.Op = &op
+		}
+	}
+	if v, ok := body["value"]; ok {
+		var val float64
+		if json.Unmarshal(v, &val) == nil {
+			rule.Value = &val
+		}
+	}
+	if rule.Metric == nil || rule.Op == nil {
+		s.writeError(w, http.StatusBadRequest, "bad_request", "metric and op are required")
+		return
+	}
+
+	windowStr := r.URL.Query().Get("window")
+	if windowStr == "" {
+		windowStr = "24h"
+	}
+	window, err := parseWindowDuration(windowStr)
+	if err != nil {
+		window = 24 * time.Hour
+	}
+	now := time.Now().UTC()
+	from := now.Add(-window)
+
+	targets, err := s.store.ListTargets(r.Context(), store.TargetFilter{})
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+
+	type matchResult struct {
+		TargetID       int64      `json:"target_id"`
+		TargetSlug     string     `json:"target_slug"`
+		WouldTrigger   bool       `json:"would_trigger"`
+		FirstTriggerAt *time.Time `json:"first_trigger_at,omitempty"`
+		CurrentValue   *float64   `json:"current_value,omitempty"`
+	}
+
+	var results []matchResult
+	for _, t := range targets {
+		rows, err := s.store.GetMetrics(r.Context(), t.ID, []string{*rule.Metric}, from, now)
+		if err != nil || len(rows) == 0 {
+			continue
+		}
+		var firstTrigger *time.Time
+		var latestVal *float64
+		for _, row := range rows {
+			v := row.Value
+			latestVal = &v
+			if evalRuleOp(*rule.Op, row.Value, rule.Value) {
+				if firstTrigger == nil {
+					firstTrigger = &row.Ts
+				}
+			}
+		}
+		results = append(results, matchResult{
+			TargetID:       t.ID,
+			TargetSlug:     t.Slug,
+			WouldTrigger:   firstTrigger != nil,
+			FirstTriggerAt: firstTrigger,
+			CurrentValue:   latestVal,
+		})
+	}
+	if results == nil {
+		results = []matchResult{}
+	}
+	s.writeJSON(w, http.StatusOK, map[string]interface{}{"matched": results})
+}
+
+func evalRuleOp(op string, val float64, threshold *float64) bool {
+	if threshold == nil {
+		return false
+	}
+	switch op {
+	case "<":
+		return val < *threshold
+	case "<=":
+		return val <= *threshold
+	case ">":
+		return val > *threshold
+	case ">=":
+		return val >= *threshold
+	case "==":
+		return val == *threshold
+	case "!=":
+		return val != *threshold
+	case "absent":
+		return false
+	}
+	return false
 }
 
 // ---- Incidents ----
@@ -987,7 +1166,7 @@ func (s *Server) handleGetIncident(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAckIncident(w http.ResponseWriter, r *http.Request) {
-	// Support both authenticated and token-based ack
+	// Support ?token= query param for one-time ack URLs (bug 10: allowed here)
 	token := r.URL.Query().Get("token")
 	if token != "" {
 		inc, err := s.store.AckIncidentByToken(r.Context(), token)
@@ -1003,7 +1182,7 @@ func (s *Server) handleAckIncident(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Authenticated ack
+	// Authenticated ack via Bearer header only
 	key, err := s.authenticate(r)
 	if err != nil {
 		s.writeError(w, http.StatusUnauthorized, "unauthorized", err.Error())
@@ -1231,69 +1410,100 @@ type IngestBody struct {
 	Components map[string]IngestComponent `json:"components"`
 }
 
+func (s *Server) handleIngestGet(w http.ResponseWriter, r *http.Request) {
+	// Simple ping for dumb devices: GET /api/v1/ingest/{slug}?token=... (bug 10: token allowed here)
+	slug := r.PathValue("slug")
+
+	key, err := s.authenticateToken(r) // allows ?token= (bug 10)
+	if err != nil || key == nil || key.Scope != "ingest" {
+		s.writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or missing ingest token")
+		return
+	}
+
+	// Rate limit (bug 2)
+	if !s.ingestRLi.allow(key.ID) {
+		s.writeError(w, http.StatusTooManyRequests, "rate_limited", "too many requests, try again in 2s")
+		return
+	}
+
+	t, err := s.store.GetTargetBySlug(r.Context(), slug)
+	if err != nil || t == nil {
+		s.writeError(w, http.StatusNotFound, "not_found", "target not found")
+		return
+	}
+
+	// Security: target must be type heartbeat (bug 2)
+	if t.Type != "heartbeat" {
+		s.writeError(w, http.StatusConflict, "type_mismatch", "target is not a heartbeat type")
+		return
+	}
+
+	// Optionally bind key to target (bug 2)
+	if key.TargetID != nil && *key.TargetID != t.ID {
+		s.writeError(w, http.StatusForbidden, "forbidden", "key not bound to this target")
+		return
+	}
+
+	// Route through engine.ProcessResult (bug 1)
+	if s.eng != nil {
+		now := time.Now().UTC()
+		rr := engine.ResultWithTarget{
+			Target: t,
+			Result: checks.Result{
+				Status: checks.StatusUp,
+			},
+			CheckedAt: now,
+		}
+		if err := s.eng.ProcessResult(r.Context(), rr); err != nil {
+			s.log.Error("ingest GET process result", "slug", slug, "err", err)
+		}
+	} else {
+		now := time.Now().UTC()
+		sample := &store.Sample{TargetID: t.ID, Ts: now, Status: store.StatusUp}
+		s.store.InsertSample(r.Context(), sample) //nolint:errcheck
+		t.LastCheckAt = &now
+		s.store.UpdateTarget(r.Context(), t) //nolint:errcheck
+	}
+
+	s.writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// IngestComponent holds per-component status from an ingest POST.
 type IngestComponent struct {
+	Name    string             `json:"name"`
 	Status  string             `json:"status"`
 	Metrics map[string]float64 `json:"metrics"`
 	Info    map[string]any     `json:"info"`
 }
 
-func (s *Server) handleIngestGet(w http.ResponseWriter, r *http.Request) {
-	// Simple ping for dumb devices: GET /api/v1/ingest/{slug}?token=...
-	slug := r.PathValue("slug")
-	token := r.URL.Query().Get("token")
-	if token == "" {
-		auth := r.Header.Get("Authorization")
-		token = strings.TrimPrefix(auth, "Bearer ")
-	}
-	if token == "" {
-		s.writeError(w, http.StatusUnauthorized, "unauthorized", "missing token")
-		return
-	}
-
-	hash := hashKey(token)
-	key, err := s.store.GetAPIKeyByHash(r.Context(), hash)
-	if err != nil || key == nil || key.Scope != "ingest" {
-		s.writeError(w, http.StatusUnauthorized, "unauthorized", "invalid token")
-		return
-	}
-
-	t, err := s.store.GetTargetBySlug(r.Context(), slug)
-	if err != nil || t == nil {
-		s.writeError(w, http.StatusNotFound, "not_found", "target not found")
-		return
-	}
-
-	now := time.Now().UTC()
-	sample := &store.Sample{TargetID: t.ID, Ts: now, Status: store.StatusUp}
-	s.store.InsertSample(r.Context(), sample) //nolint:errcheck
-	t.LastCheckAt = &now
-	s.store.UpdateTarget(r.Context(), t) //nolint:errcheck
-
-	s.writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-}
-
 func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
-	// Rate limit: simple body cap
+	// Body size cap
 	r.Body = http.MaxBytesReader(nil, r.Body, 64<<10) // 64 KB
 
 	slug := r.PathValue("slug")
-	auth := r.Header.Get("Authorization")
-	rawToken := strings.TrimPrefix(auth, "Bearer ")
-	if rawToken == "" {
-		s.writeError(w, http.StatusUnauthorized, "unauthorized", "missing token")
+
+	// Bearer-only auth for POST ingest (no ?token=, bug 10)
+	key, err := s.authenticate(r)
+	if err != nil || key == nil || key.Scope != "ingest" {
+		s.writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or missing ingest token")
 		return
 	}
 
-	hash := hashKey(rawToken)
-	key, err := s.store.GetAPIKeyByHash(r.Context(), hash)
-	if err != nil || key == nil || key.Scope != "ingest" {
-		s.writeError(w, http.StatusUnauthorized, "unauthorized", "invalid token")
+	// Rate limit per key (bug 2)
+	if !s.ingestRLi.allow(key.ID) {
+		s.writeError(w, http.StatusTooManyRequests, "rate_limited", "too many requests, try again in 2s")
 		return
 	}
 
 	t, err := s.store.GetTargetBySlug(r.Context(), slug)
 	if err != nil || t == nil {
 		s.writeError(w, http.StatusNotFound, "not_found", "target not found")
+		return
+	}
+
+	// Security: reported target must be type heartbeat (bug 2)
+	if t.Type != "heartbeat" {
+		s.writeError(w, http.StatusConflict, "type_mismatch", "target is not a heartbeat type")
 		return
 	}
 
@@ -1311,36 +1521,46 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().UTC()
 
-	// Determine status
-	status := store.StatusUp
-	switch strings.ToLower(body.Status) {
-	case "down":
-		status = store.StatusDown
-	case "degraded":
-		status = store.StatusDegraded
+	// Convert status string to checks.Status
+	ingestStatus := ingestStatusFromString(body.Status)
+
+	// Route the main target result through the engine (bug 1)
+	if s.eng != nil {
+		rr := engine.ResultWithTarget{
+			Target: t,
+			Result: checks.Result{
+				Status:  ingestStatus,
+				Metrics: body.Metrics,
+				Info:    body.Info,
+			},
+			CheckedAt: now,
+		}
+		if err := s.eng.ProcessResult(r.Context(), rr); err != nil {
+			s.log.Error("ingest process result", "slug", slug, "err", err)
+		}
+	} else {
+		// fallback when engine not wired (tests)
+		sample := &store.Sample{TargetID: t.ID, Ts: now, Status: store.Status(ingestStatus)}
+		s.store.InsertSample(r.Context(), sample) //nolint:errcheck
+		if len(body.Metrics) > 0 {
+			s.store.InsertMetrics(r.Context(), t.ID, now, body.Metrics) //nolint:errcheck
+		}
+		t.LastCheckAt = &now
+		s.store.UpdateTarget(r.Context(), t) //nolint:errcheck
 	}
 
-	sample := &store.Sample{TargetID: t.ID, Ts: now, Status: status}
-	s.store.InsertSample(r.Context(), sample) //nolint:errcheck
-
-	if len(body.Metrics) > 0 {
-		s.store.InsertMetrics(r.Context(), t.ID, now, body.Metrics) //nolint:errcheck
-	}
-	if len(body.Info) > 0 {
-		infoJSON, _ := json.Marshal(body.Info)
-		t.Info = json.RawMessage(infoJSON)
-	}
-	t.LastCheckAt = &now
-	s.store.UpdateTarget(r.Context(), t) //nolint:errcheck
-
-	// Handle components
+	// Handle components (bug 2: validate parent + type)
 	for compSlug, comp := range body.Components {
 		compTarget, _ := s.store.GetTargetBySlug(r.Context(), compSlug)
 		if compTarget == nil {
-			// Auto-create
+			// Auto-create as heartbeat_component with parent = this target
+			name := comp.Name
+			if name == "" {
+				name = compSlug
+			}
 			compTarget = &store.Target{
 				Slug:             compSlug,
-				Name:             compSlug,
+				Name:             name,
 				OwnerID:          t.OwnerID,
 				Type:             "heartbeat_component",
 				ParentID:         &t.ID,
@@ -1351,26 +1571,69 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 				RecoverThreshold: t.RecoverThreshold,
 				Enabled:          true,
 				State:            store.StateUnknown,
+				Config:           json.RawMessage("{}"),
 			}
-			s.store.CreateTarget(r.Context(), compTarget) //nolint:errcheck
+			if err := s.store.CreateTarget(r.Context(), compTarget); err != nil {
+				s.log.Error("auto-create component", "slug", compSlug, "err", err)
+				continue
+			}
+		} else {
+			// Security: existing slug must be heartbeat_component with matching parent (bug 2)
+			if compTarget.Type != "heartbeat_component" {
+				s.writeError(w, http.StatusConflict, "type_conflict",
+					fmt.Sprintf("component %q exists but is not type heartbeat_component", compSlug))
+				return
+			}
+			if compTarget.ParentID == nil || *compTarget.ParentID != t.ID {
+				s.writeError(w, http.StatusConflict, "parent_conflict",
+					fmt.Sprintf("component %q exists but has a different parent", compSlug))
+				return
+			}
+			// Update name if provided
+			if comp.Name != "" && compTarget.Name != comp.Name {
+				compTarget.Name = comp.Name
+			}
 		}
-		compStatus := store.StatusUp
-		switch strings.ToLower(comp.Status) {
-		case "down":
-			compStatus = store.StatusDown
-		case "degraded":
-			compStatus = store.StatusDegraded
+
+		compStatus := ingestStatusFromString(comp.Status)
+
+		// Route component through engine (bug 1)
+		if s.eng != nil {
+			rr := engine.ResultWithTarget{
+				Target: compTarget,
+				Result: checks.Result{
+					Status:  compStatus,
+					Metrics: comp.Metrics,
+					Info:    comp.Info,
+				},
+				CheckedAt: now,
+			}
+			if err := s.eng.ProcessResult(r.Context(), rr); err != nil {
+				s.log.Error("ingest component process result", "slug", compSlug, "err", err)
+			}
+		} else {
+			compSample := &store.Sample{TargetID: compTarget.ID, Ts: now, Status: store.Status(compStatus)}
+			s.store.InsertSample(r.Context(), compSample) //nolint:errcheck
+			if len(comp.Metrics) > 0 {
+				s.store.InsertMetrics(r.Context(), compTarget.ID, now, comp.Metrics) //nolint:errcheck
+			}
+			compTarget.LastCheckAt = &now
+			s.store.UpdateTarget(r.Context(), compTarget) //nolint:errcheck
 		}
-		compSample := &store.Sample{TargetID: compTarget.ID, Ts: now, Status: compStatus}
-		s.store.InsertSample(r.Context(), compSample) //nolint:errcheck
-		if len(comp.Metrics) > 0 {
-			s.store.InsertMetrics(r.Context(), compTarget.ID, now, comp.Metrics) //nolint:errcheck
-		}
-		compTarget.LastCheckAt = &now
-		s.store.UpdateTarget(r.Context(), compTarget) //nolint:errcheck
 	}
 
 	s.writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func ingestStatusFromString(s string) checks.Status {
+	switch strings.ToLower(s) {
+	case "down":
+		return checks.StatusDown
+	case "degraded":
+		return checks.StatusDegraded
+	default:
+		return checks.StatusUp
+	}
 }
 
 // ---- Import/Export ----

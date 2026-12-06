@@ -302,3 +302,136 @@ func TestSummary(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+// TestGetOpenIncidentForRule verifies bug 4: rule incidents are keyed by (target, rule_id).
+func TestGetOpenIncidentForRule(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	owner, _ := db.GetOwnerBySlug(ctx, "internal")
+	target := &Target{
+		Slug: "rule-test", Name: "Rule Test", OwnerID: owner.ID, Type: "http",
+		Tags: []string{}, IntervalS: 60, TimeoutS: 10,
+		FailThreshold: 2, RecoverThreshold: 1, Enabled: true, State: StateUnknown,
+	}
+	if err := db.CreateTarget(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create rules so FK constraint is satisfied
+	rule1 := &Rule{Name: "rule1", Selector: []byte("{}"), Metric: strPtr("battery"), Op: strPtr("<"),
+		Value: float64Ptr(10), Severity: "warning", Enabled: true}
+	rule2 := &Rule{Name: "rule2", Selector: []byte("{}"), Metric: strPtr("mem"), Op: strPtr("<"),
+		Value: float64Ptr(20), Severity: "warning", Enabled: true}
+	if err := db.CreateRule(ctx, rule1); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateRule(ctx, rule2); err != nil {
+		t.Fatal(err)
+	}
+
+	inc1 := &Incident{
+		TargetID: target.ID, RuleID: &rule1.ID,
+		Kind: "threshold", Severity: "warning",
+		OpenedAt: time.Now(), Message: "rule1 triggered",
+	}
+	if err := db.CreateIncident(ctx, inc1); err != nil {
+		t.Fatal(err)
+	}
+
+	inc2 := &Incident{
+		TargetID: target.ID, RuleID: &rule2.ID,
+		Kind: "threshold", Severity: "warning",
+		OpenedAt: time.Now(), Message: "rule2 triggered",
+	}
+	if err := db.CreateIncident(ctx, inc2); err != nil {
+		t.Fatal(err)
+	}
+
+	// GetOpenIncidentForRule should return the incident for the specific rule
+	found1, err := db.GetOpenIncidentForRule(ctx, target.ID, rule1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found1 == nil {
+		t.Fatal("expected incident for rule1, got nil")
+	}
+	if found1.Message != "rule1 triggered" {
+		t.Errorf("expected rule1 incident, got %q", found1.Message)
+	}
+
+	found2, err := db.GetOpenIncidentForRule(ctx, target.ID, rule2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found2 == nil {
+		t.Fatal("expected incident for rule2, got nil")
+	}
+	if found2.Message != "rule2 triggered" {
+		t.Errorf("expected rule2 incident, got %q", found2.Message)
+	}
+
+	// Close rule1 incident - GetOpenIncidentForRule should return nil for rule1
+	if err := db.CloseIncident(ctx, inc1.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	found1After, err := db.GetOpenIncidentForRule(ctx, target.ID, rule1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found1After != nil {
+		t.Error("expected nil after closing rule1 incident")
+	}
+
+	// rule2 should still be open
+	found2After, err := db.GetOpenIncidentForRule(ctx, target.ID, rule2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found2After == nil {
+		t.Error("rule2 incident should still be open")
+	}
+}
+
+func float64Ptr(f float64) *float64 { return &f }
+
+// TestInsertSampleAndMetrics verifies stub 20: sample and metrics in one transaction.
+func TestInsertSampleAndMetrics(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+
+	owner, _ := db.GetOwnerBySlug(ctx, "internal")
+	target := &Target{
+		Slug: "batch-test", Name: "Batch Test", OwnerID: owner.ID, Type: "http",
+		Tags: []string{}, IntervalS: 60, TimeoutS: 10,
+		FailThreshold: 2, RecoverThreshold: 1, Enabled: true, State: StateUnknown,
+	}
+	db.CreateTarget(ctx, target)
+
+	now := time.Now().UTC()
+	sample := &Sample{TargetID: target.ID, Ts: now, Status: StatusUp}
+	metrics := map[string]float64{"latency_ms": 123.4, "battery": 85.0}
+
+	if err := db.InsertSampleAndMetrics(ctx, sample, metrics); err != nil {
+		t.Fatalf("InsertSampleAndMetrics: %v", err)
+	}
+	if sample.ID == 0 {
+		t.Error("expected non-zero sample ID after insert")
+	}
+
+	// Verify metrics were stored
+	rows, err := db.GetMetrics(ctx, target.ID, nil, now.Add(-time.Second), now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := make(map[string]float64)
+	for _, r := range rows {
+		found[r.Name] = r.Value
+	}
+	if found["latency_ms"] != 123.4 {
+		t.Errorf("latency_ms: got %v, want 123.4", found["latency_ms"])
+	}
+	if found["battery"] != 85.0 {
+		t.Errorf("battery: got %v, want 85.0", found["battery"])
+	}
+}
