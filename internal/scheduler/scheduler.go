@@ -17,7 +17,8 @@ import (
 type Job struct {
 	Target  *store.Target
 	NextRun time.Time
-	index   int // heap index
+	index   int  // heap index; -1 while the job is popped (queued for or running in a worker)
+	removed bool // set when the target is removed/paused while the job is in flight
 }
 
 // jobHeap implements heap.Interface for Job.
@@ -116,10 +117,7 @@ func (sc *Scheduler) AddOrUpdate(t *store.Target) {
 
 	if !t.Enabled || t.Type == "heartbeat" || t.Type == "heartbeat_component" {
 		// Remove from schedule if disabled or heartbeat (driven by ingest)
-		if job, ok := sc.jobMap[t.ID]; ok {
-			heap.Remove(&sc.jobs, job.index)
-			delete(sc.jobMap, t.ID)
-		}
+		sc.removeLocked(t.ID)
 		return
 	}
 
@@ -128,6 +126,9 @@ func (sc *Scheduler) AddOrUpdate(t *store.Target) {
 
 	if job, ok := sc.jobMap[t.ID]; ok {
 		job.Target = t
+		if job.index < 0 {
+			return // in flight: it is re-pushed with the new target when the check finishes
+		}
 		// Keep existing next run unless interval changed
 		if job.NextRun.Before(time.Now()) {
 			job.NextRun = nextRun
@@ -144,17 +145,28 @@ func (sc *Scheduler) AddOrUpdate(t *store.Target) {
 func (sc *Scheduler) Remove(targetID int64) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	if job, ok := sc.jobMap[targetID]; ok {
-		heap.Remove(&sc.jobs, job.index)
-		delete(sc.jobMap, targetID)
+	sc.removeLocked(targetID)
+}
+
+// removeLocked drops a target's job. A job that is in flight (index -1) is not in the heap;
+// it is flagged so the worker neither reports its result nor reschedules it.
+func (sc *Scheduler) removeLocked(targetID int64) {
+	job, ok := sc.jobMap[targetID]
+	if !ok {
+		return
 	}
+	if job.index >= 0 {
+		heap.Remove(&sc.jobs, job.index)
+	}
+	job.removed = true
+	delete(sc.jobMap, targetID)
 }
 
 // ScheduleNow schedules an immediate check for a target.
 func (sc *Scheduler) ScheduleNow(targetID int64) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	if job, ok := sc.jobMap[targetID]; ok {
+	if job, ok := sc.jobMap[targetID]; ok && job.index >= 0 {
 		job.NextRun = time.Now()
 		heap.Fix(&sc.jobs, job.index)
 	}
@@ -204,7 +216,9 @@ func (sc *Scheduler) worker(ctx context.Context) {
 }
 
 func (sc *Scheduler) runJob(ctx context.Context, job *Job) {
+	sc.mu.Lock()
 	t := job.Target
+	sc.mu.Unlock()
 	checker, ok := sc.registry.Get(t.Type)
 	if !ok {
 		sc.log.Warn("unknown check type", "type", t.Type, "target", t.Slug)
@@ -229,6 +243,13 @@ func (sc *Scheduler) runJob(ctx context.Context, job *Job) {
 	}
 	result := checker.Check(checkCtx, ct)
 
+	sc.mu.Lock()
+	removed := job.removed
+	sc.mu.Unlock()
+	if removed {
+		return // paused/deleted while running: drop the result so it cannot overwrite the change
+	}
+
 	if sc.onResult != nil {
 		sc.onResult(ctx, t, result, checkedAt)
 	}
@@ -244,6 +265,9 @@ func (sc *Scheduler) runJob(ctx context.Context, job *Job) {
 func (sc *Scheduler) reschedule(job *Job) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
+	if job.removed {
+		return
+	}
 	jitter := time.Duration(rand.Intn(5000)) * time.Millisecond
 	job.NextRun = time.Now().Add(time.Duration(job.Target.IntervalS)*time.Second + jitter)
 	heap.Push(&sc.jobs, job)
@@ -253,6 +277,9 @@ func (sc *Scheduler) reschedule(job *Job) {
 func (sc *Scheduler) rescheduleQuick(job *Job, intervalS int) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
+	if job.removed {
+		return
+	}
 	quick := time.Duration(10) * time.Second
 	if time.Duration(intervalS)*time.Second < quick {
 		quick = time.Duration(intervalS) * time.Second
