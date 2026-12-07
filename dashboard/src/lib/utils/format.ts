@@ -117,9 +117,9 @@ export type MetricPoint = {
 	avg?: number;
 };
 
-export function pivotMetrics(rows: MetricPoint[]): Map<string, { ts: number; value: number }[]> {
+export function pivotMetrics(rows: MetricPoint[] | null | undefined): Map<string, { ts: number; value: number }[]> {
 	const map = new Map<string, { ts: number; value: number }[]>();
-	for (const row of rows) {
+	for (const row of rows ?? []) {
 		const when = row.ts ?? row.bucket_ts;
 		const value = row.value ?? row.avg;
 		if (!when || value === undefined || value === null) continue;
@@ -145,15 +145,16 @@ export function sortMetricNames(names: string[]): string[] {
 }
 
 /** Get a normalised latency_ms from a last_result (tolerates capitalised legacy keys) */
-export function getLatencyMs(lr: { latency_ms?: number; Latency?: number }): number {
+export function getLatencyMs(lr: { latency_ms?: number; Latency?: number } | null | undefined): number {
+	if (!lr) return 0;
 	if (lr.latency_ms != null) return lr.latency_ms;
 	if (lr.Latency != null) return lr.Latency / 1_000_000; // legacy was ns
 	return 0;
 }
 
 /** Get status from last_result (tolerates capitalised legacy keys) */
-export function getStatus(lr: { status?: string; Status?: string }): string {
-	return lr.status ?? lr.Status ?? 'unknown';
+export function getStatus(lr: { status?: string; Status?: string } | null | undefined): string {
+	return lr?.status ?? lr?.Status ?? 'unknown';
 }
 
 /** Format a date for display: "Dec 6, 20:32" */

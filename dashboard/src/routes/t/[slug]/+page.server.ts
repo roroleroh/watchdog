@@ -87,12 +87,12 @@ export const load: PageServerLoad = async ({ params, url }) => {
 		target,
 		owner,
 		parent,
-		children: childrenRes.data,
+		children: childrenRes.data ?? [],
 		metrics: Object.fromEntries(metricMap),
 		metricNames,
 		uptime: uptimeRes.data,
 		daily: uptimeRes.daily,
-		incidents: incRes.data,
+		incidents: incRes.data ?? [],
 		range
 	};
 };
