@@ -2,6 +2,7 @@ import type { PageServerLoad } from './$types.js';
 import * as api from '$lib/server/api.js';
 import * as mock from '$lib/server/mock.js';
 import type { Target, Incident, TreeOwnerGroup, Summary } from '$lib/types.js';
+import { applyHours } from '$lib/server/hours.js';
 
 const isMock = process.env.MOCK === '1';
 
@@ -37,6 +38,12 @@ export const load: PageServerLoad = async ({ url }) => {
 		}
 	}
 
+	// Devices outside opening hours: shown as "closed", not counted as down, no red banner.
+	const { counts, closedIds } = applyHours(tree.data);
+	summary = { ...summary, state_counts: counts };
+	const hiddenIncidents = incidents.filter((i) => closedIds.has(i.target_id)).length;
+	incidents = incidents.filter((i) => !closedIds.has(i.target_id));
+
 	// Build a target id -> target map for incident display
 	const targetMap: Record<string, Target> = {};
 	for (const group of tree.data) {
@@ -53,6 +60,7 @@ export const load: PageServerLoad = async ({ url }) => {
 		summary,
 		tree: tree.data,
 		incidents,
+		hiddenIncidents,
 		targetMap,
 		filters: { q, ownerFilter, stateFilter, typeFilter, tagFilter, criticalOnly }
 	};

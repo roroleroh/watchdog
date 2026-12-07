@@ -20,7 +20,8 @@
 			down: 'Down',
 			degraded: 'Degraded',
 			unknown: 'Unknown',
-			paused: 'Paused'
+			paused: 'Paused',
+			closed: 'Closed (outside opening hours)'
 		};
 		return map[s] ?? s;
 	}

@@ -3,6 +3,7 @@ import { error } from '@sveltejs/kit';
 import * as api from '$lib/server/api.js';
 import * as mock from '$lib/server/mock.js';
 import type { TreeEntry } from '$lib/types.js';
+import { applyHours } from '$lib/server/hours.js';
 
 const isMock = process.env.MOCK === '1';
 
@@ -23,14 +24,9 @@ export const load: PageServerLoad = async ({ params }) => {
 		const owner = mock.mockOwners.find((o) => o.slug === slug);
 		if (!owner) throw error(404, 'Owner not found');
 
-		const targets = mock.mockTargets.filter((t) => t.owner_id === owner.id);
-		const tree = mock.mockTree().data.find((g) => g.owner.id === owner.id)?.targets ?? [];
-
-		const counts = { up: 0, down: 0, degraded: 0, unknown: 0, paused: 0 };
-		for (const t of targets) {
-			if (t.state in counts) (counts as Record<string, number>)[t.state]++;
-		}
-
+		const group = mock.mockTree().data.filter((g) => g.owner.id === owner.id);
+		const { counts } = applyHours(group);
+		const tree = group[0]?.targets ?? [];
 		return { owner, tree, counts, uptime: ownerUptime(tree) };
 	}
 
@@ -42,13 +38,9 @@ export const load: PageServerLoad = async ({ params }) => {
 	}
 
 	const treeRes = await api.getTree().catch(() => ({ data: [] }));
-	const tree = treeRes.data.find((g) => g.owner.id === owner.id)?.targets ?? [];
-	const targets = tree.flatMap((e) => [e.target, ...e.children.map((c) => c.target)]);
-
-	const counts = { up: 0, down: 0, degraded: 0, unknown: 0, paused: 0 };
-	for (const t of targets) {
-		if (t.state in counts) (counts as Record<string, number>)[t.state]++;
-	}
+	const group = treeRes.data.filter((g) => g.owner.id === owner.id);
+	const { counts } = applyHours(group);
+	const tree = group[0]?.targets ?? [];
 
 	return { owner, tree, counts, uptime: ownerUptime(tree) };
 };

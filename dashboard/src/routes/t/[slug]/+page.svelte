@@ -1,436 +1,323 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
+	import { navigating, page } from '$app/state';
+	import TimeSeries from '$lib/components/TimeSeries.svelte';
 	import type { PageData } from './$types.js';
 	import {
 		timeAgo,
 		fmtLatency,
-		fmtPct,
 		fmtMetric,
-		metricUnit,
 		durationSince,
+		durationBetween,
 		uptimeWindowLabel,
-		uptimeColor,
 		fmtDate,
+		fmtUptime,
+		uptimeClass,
+		certDaysLeft,
+		certClass,
 		getLatencyMs
 	} from '$lib/utils/format.js';
 
-	export let data: PageData;
+	let { data }: { data: PageData } = $props();
 
-	const target = data.target;
-	const owner = data.owner;
-	const parent = data.parent;
+	const RANGES = ['1h', '6h', '24h', '7d', '30d', '90d'];
+	const STATE_LABEL: Record<string, string> = {
+		up: 'Operational',
+		down: 'Down',
+		degraded: 'Degraded',
+		unknown: 'Unknown',
+		paused: 'Paused',
+		closed: 'Closed'
+	};
 
-	function stateLabel(s: string): string {
-		const map: Record<string, string> = {
-			up: 'Up',
-			down: 'Down',
-			degraded: 'Degraded',
-			unknown: 'Unknown',
-			paused: 'Paused'
-		};
-		return map[s] ?? s;
-	}
+	let target = $derived(data.target);
+	let owner = $derived(data.owner);
+	let parent = $derived(data.parent);
 
+	// Range switch: client-side navigation, no scroll jump; charts update in place.
+	let pendingRange = $state<string | null>(null);
+	let loading = $derived(navigating.to?.url.pathname === page.url.pathname);
+	$effect(() => {
+		if (!loading) pendingRange = null;
+	});
 	function setRange(r: string) {
-		goto(`/t/${target.slug}?range=${r}`);
+		if (r === data.range) return;
+		pendingRange = r;
+		const url = new URL(page.url);
+		url.searchParams.set('range', r);
+		goto(url, { noScroll: true, keepFocus: true, replaceState: true });
 	}
+	let activeRange = $derived(pendingRange ?? data.range);
 
-	// Daily bar colour: ≥99.9% fine, ≥99% amber, below red; no checks that day = muted.
+	// Response time gets the hero chart; everything else goes in the grid.
+	const LATENCY = 'latency_ms';
+	let latency = $derived(data.metrics[LATENCY] ?? []);
+	let otherMetrics = $derived(data.metricNames.filter((n) => n !== LATENCY));
+	const PALETTE = ['--chart-2', '--chart-3', '--chart-4', '--chart-1'];
+
+	function stats(pts: { value: number }[]) {
+		if (!pts.length) return null;
+		const vals = pts.map((p) => p.value).sort((a, b) => a - b);
+		const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+		return {
+			avg,
+			p95: vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.95))],
+			max: vals[vals.length - 1],
+			last: pts[pts.length - 1].value
+		};
+	}
+	let latStats = $derived(stats(latency));
+
+	let uptimeMap = $derived(
+		Object.fromEntries((data.uptime ?? []).map((u) => [uptimeWindowLabel(u.window), u]))
+	);
+	let cert = $derived(certDaysLeft(target));
+	let infoEntries = $derived(Object.entries(target.last_result?.info ?? target.info ?? {}));
+	let metricEntries = $derived(Object.entries(target.last_result?.metrics ?? {}));
+	let openIncidents = $derived((data.incidents ?? []).filter((i) => !i.closed_at));
+
 	function dayColor(pct: number | null): string {
 		if (pct === null) return 'unknown';
 		if (pct >= 99.9) return 'up';
 		if (pct >= 99) return 'degraded';
 		return 'down';
 	}
-
-	function fmtDayPct(pct: number): string {
-		return pct >= 99.995 ? '100%' : `${pct.toFixed(2)}%`;
-	}
-
-	// uPlot is typed loosely to avoid bundling its full type definitions.
-	// Charts are created in a Svelte action so each one mounts/destroys with its element.
-	type UPlotCtor = new (
-		opts: Record<string, unknown>,
-		data: unknown[],
-		target: HTMLElement
-	) => { setSize: (sz: { width: number; height: number }) => void };
-
-	// Shared promise so uPlot CSS is imported only once
-	let uplotPromise: Promise<UPlotCtor | null> | null = null;
-
-	function loadUPlot(): Promise<UPlotCtor | null> {
-		if (!uplotPromise) {
-			uplotPromise = import('uplot')
-				.then((mod) => {
-					import('uplot/dist/uPlot.min.css').catch(() => {});
-					return ((mod as any).default ?? (mod as any)) as UPlotCtor;
-				})
-				.catch((e) => {
-					console.error('uPlot load failed', e);
-					return null;
-				});
-		}
-		return uplotPromise;
-	}
-
-	// Svelte action: initializes a uPlot chart inside `el` for metric `name`.
-	const CHART_H = 120;
-
-	function initChart(el: HTMLElement, name: string) {
-		let ro: ResizeObserver | null = null;
-
-		loadUPlot().then((UPlot) => {
-			if (!UPlot || !el.isConnected) return;
-			const series = data.metrics[name] ?? [];
-			if (series.length < 2) return;
-
-			const xs = series.map((p: { ts: number; value: number }) => p.ts);
-			const ys = series.map((p: { ts: number; value: number }) => p.value);
-
-			const isDark =
-				!document.documentElement.getAttribute('data-theme')?.includes('light') &&
-				!window.matchMedia('(prefers-color-scheme: light)').matches;
-
-			const textColor = isDark ? '#8892a4' : '#5a6475';
-			const gridColor = isDark ? '#1c1f29' : '#e3e7ed';
-			const seriesColor = '#4b8ef0';
-
-			const opts: Record<string, any> = {
-				width: el.offsetWidth || 380,
-				height: CHART_H,
-				cursor: { sync: { key: 'wd-charts' } },
-				legend: { show: false },
-				axes: [
-					{
-						stroke: textColor,
-						grid: { stroke: gridColor, width: 1 },
-						ticks: { stroke: gridColor, size: 4 },
-						size: 22,
-						font: '11px Inter, system-ui'
-					},
-					{
-						stroke: textColor,
-						grid: { stroke: gridColor, width: 1 },
-						size: 58,
-						font: '11px Inter, system-ui',
-						// Unit-aware tick labels ("1.2 KB", "250ms") so wide values aren't clipped.
-						values: (_u: unknown, splits: number[]) => splits.map((v) => fmtMetric(name, v))
-					}
-				],
-				series: [
-					{},
-					{
-						stroke: seriesColor,
-						fill: seriesColor + '20',
-						width: 1.5,
-						spanGaps: false
-					}
-				],
-				scales: { x: { time: true } }
-			};
-
-			// Replace placeholder with the uPlot canvas
-			el.innerHTML = '';
-			const chart = new UPlot(opts, [xs, ys], el);
-
-			ro = new ResizeObserver(() => {
-				chart.setSize({ width: el.offsetWidth, height: CHART_H });
-			});
-			ro.observe(el);
-		});
-
-		return {
-			destroy() {
-				ro?.disconnect();
-			}
-		};
-	}
-
-	// Info keys from last_result
-	$: infoEntries = Object.entries(target.last_result?.info ?? target.info ?? {});
-	$: metricEntries = Object.entries(target.last_result?.metrics ?? {});
-
-	// Uptime map
-	$: uptimeMap = Object.fromEntries(
-		(data.uptime ?? []).map((u) => [uptimeWindowLabel(u.window), u])
-	);
+	const fmtDayPct = (pct: number) => (pct >= 99.995 ? '100%' : `${pct.toFixed(2)}%`);
 </script>
 
 <svelte:head>
 	<title>{target.name} — Watchdog</title>
 </svelte:head>
 
-<!-- Target header -->
-<div
-	class="target-header"
-	style="margin: calc(-1 * var(--sp-6)); margin-bottom: 0; padding: var(--sp-5) var(--sp-6);"
->
-	<div class="target-breadcrumb">
+<!-- Header -->
+<header class="t-head">
+	<nav class="crumbs" aria-label="Breadcrumb">
 		<a href="/">Overview</a>
-		{#if parent}
-			/ <a href="/t/{parent.slug}">{parent.name}</a>
-		{/if}
-		{#if owner}
-			/ <a href="/owners/{owner.slug}">{owner.name}</a>
-		{/if}
-	</div>
-
-	<div class="target-name">
-		<span class="state-dot {target.state} large" aria-label="State: {stateLabel(target.state)}"
-		></span>
-		{target.name}
-		{#each target.tags ?? [] as tag}
-			<span class="tag {tag === 'critical' ? 'critical' : ''}">{tag}</span>
-		{/each}
-	</div>
-
-	<div class="target-meta">
-		<span class="mono text-muted" style="font-size: 12px;">{target.slug}</span>
-		<span class="dot-sep">·</span>
-		<span>{target.type}</span>
-		<span class="dot-sep">·</span>
-		<span style="color: var(--state-{target.state})">{stateLabel(target.state)}</span>
-		{#if target.state_since}
-			<span class="text-muted"
-				>since {fmtDate(target.state_since)} ({durationSince(target.state_since)})</span
-			>
-		{/if}
-		{#if owner}
-			<span class="dot-sep">·</span>
-			<a href="/owners/{owner.slug}">{owner.name}</a>
-		{/if}
-		{#if target.last_check_at}
-			<span class="dot-sep">·</span>
-			<span class="text-muted">Checked {timeAgo(target.last_check_at)}</span>
-		{/if}
-	</div>
-
-	{#if target.last_result?.error}
-		<div class="last-error mono text-sm" title="Last error">
-			{target.last_result.error}
+		{#if owner}<span>/</span><a href="/owners/{owner.slug}">{owner.name}</a>{/if}
+		{#if parent}<span>/</span><a href="/t/{parent.slug}">{parent.name}</a>{/if}
+	</nav>
+	<div class="t-title-row">
+		<div class="t-title">
+			<h1>{target.name}</h1>
+			<span class="pill {target.state}">
+				<span class="state-dot {target.state}"></span>{STATE_LABEL[target.state] ?? target.state}
+			</span>
+			{#each target.tags ?? [] as tag}
+				<span class="tag {tag === 'critical' ? 'critical' : ''}">{tag}</span>
+			{/each}
 		</div>
+		<div class="range-picker" role="group" aria-label="Time range">
+			{#each RANGES as r}
+				<button
+					class:active={activeRange === r}
+					aria-pressed={activeRange === r}
+					onclick={() => setRange(r)}>{r}</button
+				>
+			{/each}
+		</div>
+	</div>
+	<div class="t-meta">
+		<span class="mono">{target.slug}</span>
+		<span>{target.type}</span>
+		{#if target.state_since}<span
+				>{STATE_LABEL[target.state] ?? target.state} for {durationSince(target.state_since)}</span
+			>{/if}
+		{#if target.last_check_at}<span>Checked {timeAgo(target.last_check_at)}</span>{/if}
+		{#if target.interval_s && target.type !== 'heartbeat'}<span>Every {target.interval_s}s</span
+			>{/if}
+	</div>
+	{#if target.last_result?.error && target.state !== 'up'}
+		<div class="last-error mono">{target.last_result.error}</div>
 	{/if}
-</div>
+</header>
 
-<div style="padding: var(--sp-6);">
-	<!-- 90-day uptime strip -->
+<div class="t-body" class:loading>
+	<!-- KPI cards -->
+	<div class="kpis">
+		{#each ['24h', '7d', '30d', '90d'] as w}
+			{@const u = uptimeMap[w]}
+			<div class="kpi">
+				<span class="kpi-label">Uptime {w}</span>
+				<span class="kpi-value {uptimeClass(u?.uptime_pct)}">{fmtUptime(u?.uptime_pct)}</span>
+			</div>
+		{/each}
+		{#if latStats}
+			<div class="kpi">
+				<span class="kpi-label">Avg response ({data.range})</span>
+				<span class="kpi-value">{fmtLatency(latStats.avg)}</span>
+			</div>
+		{/if}
+		{#if cert !== null}
+			<div class="kpi">
+				<span class="kpi-label">Certificate</span>
+				<span class="kpi-value {certClass(cert)}">{cert} days</span>
+			</div>
+		{/if}
+	</div>
+
+	<!-- Response time (hero) -->
+	{#if latency.length || data.metricNames.includes(LATENCY)}
+		<section class="card">
+			<div class="card-header">
+				<div>
+					<div class="card-title">Response time</div>
+					<div class="card-sub">Last {data.range}</div>
+				</div>
+				{#if latStats}
+					<div class="hero-stats">
+						<div><span>Avg</span><b>{fmtLatency(latStats.avg)}</b></div>
+						<div><span>P95</span><b>{fmtLatency(latStats.p95)}</b></div>
+						<div><span>Max</span><b>{fmtLatency(latStats.max)}</b></div>
+					</div>
+				{/if}
+			</div>
+			<div class="card-body chart-body">
+				<TimeSeries points={latency} name={LATENCY} height={240} />
+			</div>
+		</section>
+	{/if}
+
+	<!-- 90-day history -->
 	{#if data.daily?.length}
-		<section style="margin-bottom: var(--sp-6);">
-			<div class="section-header">
-				<span class="section-title">90-day history</span>
+		<section class="card">
+			<div class="card-header">
+				<div class="card-title">90-day history</div>
+				<span class="card-sub">{fmtUptime(uptimeMap['90d']?.uptime_pct)} uptime</span>
 			</div>
-			<div class="uptime-strip" role="img" aria-label="Daily uptime, last 90 days">
-				{#each data.daily as d (d.day)}
-					<div
-						class="uptime-strip-bar {dayColor(d.uptime_pct)}"
-						title="{new Date(d.day + 'T00:00:00Z').toLocaleDateString('en-GB', {
-							month: 'short',
-							day: 'numeric',
-							timeZone: 'UTC'
-						})}: {d.uptime_pct === null
-							? 'no data'
-							: `${fmtDayPct(d.uptime_pct)} · ${d.total.toLocaleString('en-GB')} checks`}"
-					></div>
-				{/each}
-			</div>
-		</section>
-	{/if}
-
-	<!-- Uptime numbers -->
-	{#if data.uptime?.length}
-		<section style="margin-bottom: var(--sp-6);">
-			<div class="uptime-nums">
-				{#each ['24h', '7d', '30d', '90d'] as window}
-					{@const u = uptimeMap[window]}
-					{#if u}
-						<div class="uptime-num-item">
-							<span
-								class="uptime-num-pct {uptimeColor(u.uptime_pct) !== 'up'
-									? uptimeColor(u.uptime_pct)
-									: ''}"
-							>
-								{fmtPct(u.uptime_pct)}
-							</span>
-							<span class="uptime-num-label">{window}</span>
-						</div>
-					{/if}
-				{/each}
-			</div>
-		</section>
-	{/if}
-
-	<!-- Range picker + metrics -->
-	{#if data.metricNames.length > 0}
-		<section style="margin-bottom: var(--sp-6);">
-			<div class="section-header">
-				<span class="section-title">Metrics</span>
-				<div class="range-picker" role="group" aria-label="Time range">
-					{#each ['1h', '6h', '24h', '7d', '30d', '90d'] as r}
-						<button
-							class:active={data.range === r}
-							onclick={() => setRange(r)}
-							aria-pressed={data.range === r}>{r}</button
-						>
+			<div class="card-body">
+				<div class="uptime-strip" role="img" aria-label="Daily uptime, last 90 days">
+					{#each data.daily as d (d.day)}
+						<div
+							class="uptime-strip-bar {dayColor(d.uptime_pct)}"
+							title="{new Date(d.day + 'T00:00:00Z').toLocaleDateString('en-GB', {
+								month: 'short',
+								day: 'numeric',
+								timeZone: 'UTC'
+							})}: {d.uptime_pct === null
+								? 'no data'
+								: `${fmtDayPct(d.uptime_pct)} · ${d.total.toLocaleString('en-GB')} checks`}"
+						></div>
 					{/each}
 				</div>
+				<div class="strip-axis"><span>90 days ago</span><span>Today</span></div>
 			</div>
+		</section>
+	{/if}
 
-			<div class="metric-grid">
-				{#each data.metricNames as name}
-					<div class="metric-card">
-						<div class="metric-card-header">
-							<span>{name.replace(/_/g, ' ')}</span>
-							<span class="metric-card-unit">{metricUnit(name)}</span>
-						</div>
-						<div class="metric-card-chart" use:initChart={name}>
-							<div class="chart-placeholder" aria-hidden="true"></div>
-						</div>
+	<!-- Other metrics -->
+	{#if otherMetrics.length}
+		<div class="metric-grid">
+			{#each otherMetrics as name, i (name)}
+				{@const pts = data.metrics[name] ?? []}
+				<section class="metric-card">
+					<div class="metric-card-header">{name.replace(/_/g, ' ')}</div>
+					<div class="metric-card-value">
+						{pts.length ? fmtMetric(name, pts[pts.length - 1].value) : '—'}
 					</div>
-				{/each}
-			</div>
-		</section>
-	{/if}
-
-	<!-- Current metrics -->
-	{#if metricEntries.length > 0}
-		<section style="margin-bottom: var(--sp-6);">
-			<div class="section-header">
-				<span class="section-title">Current values</span>
-			</div>
-			<table class="info-table">
-				<tbody>
-					{#each metricEntries as [key, val]}
-						<tr>
-							<th>{key}</th>
-							<td class="num">{fmtMetric(key, val as number)}</td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
-		</section>
-	{/if}
-
-	<!-- Info -->
-	{#if infoEntries.length > 0}
-		<section style="margin-bottom: var(--sp-6);">
-			<div class="section-header">
-				<span class="section-title">Info</span>
-			</div>
-			<table class="info-table">
-				<tbody>
-					{#each infoEntries as [key, val]}
-						<tr>
-							<th>{key}</th>
-							<td class="mono text-sm">
-								{#if key === 'tls_days_left' && typeof val === 'number'}
-									<span class={val < 3 ? 'cert-crit' : val < 14 ? 'cert-warn' : ''}>
-										{val} days
-									</span>
-								{:else if typeof val === 'object'}
-									{JSON.stringify(val)}
-								{:else}
-									{val}
-								{/if}
-							</td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
-		</section>
-	{/if}
-
-	<!-- Config -->
-	<section style="margin-bottom: var(--sp-6);">
-		<div class="section-header">
-			<span class="section-title">Config</span>
+					<div class="metric-card-chart">
+						<TimeSeries points={pts} {name} color={PALETTE[i % PALETTE.length]} height={130} />
+					</div>
+				</section>
+			{/each}
 		</div>
-		<pre class="config-json mono text-sm">{JSON.stringify(target.config, null, 2)}</pre>
-	</section>
+	{/if}
+
+	<div class="two-col">
+		<!-- Incidents -->
+		<section class="card">
+			<div class="card-header">
+				<div class="card-title">Incidents</div>
+				<span class="card-sub">
+					{openIncidents.length ? `${openIncidents.length} open` : 'None open'}
+				</span>
+			</div>
+			{#if data.incidents?.length}
+				<table class="data-table">
+					<thead>
+						<tr><th>Opened</th><th>Duration</th><th>Severity</th><th>Message</th></tr>
+					</thead>
+					<tbody>
+						{#each data.incidents.slice(0, 30) as inc (inc.id)}
+							<tr>
+								<td class="text-sm text-muted nowrap">{fmtDate(inc.opened_at)}</td>
+								<td class="num text-sm nowrap" class:open={!inc.closed_at}>
+									{inc.closed_at
+										? durationBetween(inc.opened_at, inc.closed_at)
+										: durationSince(inc.opened_at)}
+								</td>
+								<td><span class="sev sev-{inc.severity}">{inc.severity}</span></td>
+								<td class="msg"><span title={inc.message}>{inc.message}</span></td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+			{:else}
+				<div class="card-body empty">No incidents recorded.</div>
+			{/if}
+		</section>
+
+		<!-- Details -->
+		<section class="card">
+			<div class="card-header"><div class="card-title">Details</div></div>
+			<div class="card-body">
+				<table class="info-table">
+					<tbody>
+						{#if owner}<tr
+								><th>Owner</th><td><a href="/owners/{owner.slug}">{owner.name}</a></td></tr
+							>{/if}
+						{#each metricEntries as [key, val]}
+							<tr><th>{key}</th><td class="num">{fmtMetric(key, val as number)}</td></tr>
+						{/each}
+						{#each infoEntries as [key, val]}
+							<tr>
+								<th>{key}</th>
+								<td class="mono text-sm">{typeof val === 'object' ? JSON.stringify(val) : val}</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+				<details class="config">
+					<summary>Configuration</summary>
+					<pre class="mono">{JSON.stringify(target.config, null, 2)}</pre>
+				</details>
+			</div>
+		</section>
+	</div>
 
 	<!-- Children -->
 	{#if data.children?.length}
-		<section style="margin-bottom: var(--sp-6);">
-			<div class="section-header">
-				<span class="section-title">Children ({data.children.length})</span>
+		<section class="card">
+			<div class="card-header">
+				<div class="card-title">Components</div>
+				<span class="card-sub">{data.children.length}</span>
 			</div>
 			<table class="data-table">
-				<thead>
-					<tr>
-						<th></th>
-						<th>Name</th>
-						<th>Type</th>
-						<th>Latency</th>
-						<th>Checked</th>
-					</tr>
-				</thead>
+				<thead
+					><tr
+						><th style="width:28px"></th><th>Name</th><th>Type</th><th class="num">Latency</th><th
+							>Checked</th
+						></tr
+					></thead
+				>
 				<tbody>
-					{#each data.children as child}
+					{#each data.children as child (child.id)}
 						<tr class="target-row" onclick={() => goto(`/t/${child.slug}`)}>
-							<td><span class="state-dot {child.state}"></span></td>
+							<td><span class="state-dot {child.state}" title={STATE_LABEL[child.state]}></span></td
+							>
 							<td
-								><a href="/t/{child.slug}" onclick={(e) => e.stopPropagation()} class="target-link"
+								><a href="/t/{child.slug}" class="target-link" onclick={(e) => e.stopPropagation()}
 									>{child.name}</a
 								></td
 							>
 							<td class="text-muted text-sm">{child.type}</td>
 							<td class="num text-sm">
-								{#if getLatencyMs(child.last_result) > 0}
-									{fmtLatency(getLatencyMs(child.last_result))}
-								{:else}—{/if}
+								{getLatencyMs(child.last_result) > 0
+									? fmtLatency(getLatencyMs(child.last_result))
+									: '—'}
 							</td>
-							<td class="text-sm text-muted">{timeAgo(child.last_check_at)}</td>
-						</tr>
-					{/each}
-				</tbody>
-			</table>
-		</section>
-	{/if}
-
-	<!-- Incidents -->
-	{#if data.incidents?.length}
-		<section>
-			<div class="section-header">
-				<span class="section-title">Incidents</span>
-			</div>
-			<table class="data-table">
-				<thead>
-					<tr>
-						<th>Opened</th>
-						<th>Duration</th>
-						<th>Kind</th>
-						<th>Severity</th>
-						<th>Message</th>
-						<th>Status</th>
-					</tr>
-				</thead>
-				<tbody>
-					{#each data.incidents.slice(0, 50) as inc}
-						<tr>
-							<td class="text-sm text-muted">{fmtDate(inc.opened_at)}</td>
-							<td class="num text-sm">
-								{#if inc.closed_at}
-									{durationSince(inc.opened_at)}
-								{:else}
-									<span style="color: var(--state-down)">{durationSince(inc.opened_at)}</span>
-								{/if}
-							</td>
-							<td class="text-sm">{inc.kind}</td>
-							<td>
-								<span class="sev-{inc.severity}" style="font-size: 11px; font-weight: 600;"
-									>{inc.severity}</span
-								>
-							</td>
-							<td style="max-width: 320px;">
-								<span
-									class="mono text-muted"
-									style="font-size: 11px; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;"
-									title={inc.message}>{inc.message}</span
-								>
-							</td>
-							<td class="text-sm text-muted">
-								{inc.closed_at ? 'Closed' : 'Open'}
-								{inc.ack_by ? ` · Acked by ${inc.ack_by}` : ''}
-							</td>
+							<td class="text-sm text-muted"
+								>{child.last_check_at ? timeAgo(child.last_check_at) : '—'}</td
+							>
 						</tr>
 					{/each}
 				</tbody>
@@ -440,58 +327,169 @@
 </div>
 
 <style>
-	.state-dot.large {
-		width: 12px;
-		height: 12px;
+	.t-head {
+		margin-bottom: var(--sp-5);
 	}
-
-	.dot-sep {
+	.crumbs {
+		display: flex;
+		gap: var(--sp-2);
+		font-size: var(--text-sm);
 		color: var(--text-muted);
-		margin: 0 2px;
+		margin-bottom: var(--sp-2);
 	}
-
-	.last-error {
+	.crumbs a {
+		color: var(--text-subtle);
+	}
+	.t-title-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--sp-4);
+		flex-wrap: wrap;
+	}
+	.t-title {
+		display: flex;
+		align-items: center;
+		gap: var(--sp-3);
+		flex-wrap: wrap;
+		min-width: 0;
+	}
+	h1 {
+		font-size: var(--text-xl);
+		letter-spacing: -0.01em;
+	}
+	.pill {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		height: 24px;
+		padding: 0 var(--sp-2);
+		border-radius: 999px;
+		font-size: var(--text-sm);
+		font-weight: 500;
+		background: var(--bg-active);
+		color: var(--text-subtle);
+	}
+	.pill.up {
+		background: var(--state-up-bg);
+		color: var(--state-up);
+	}
+	.pill.down {
+		background: var(--state-down-bg);
+		color: var(--state-down);
+	}
+	.pill.degraded {
+		background: var(--state-degraded-bg);
+		color: var(--state-degraded);
+	}
+	.t-meta {
+		display: flex;
+		flex-wrap: wrap;
+		gap: var(--sp-1) var(--sp-4);
 		margin-top: var(--sp-2);
+		font-size: var(--text-sm);
+		color: var(--text-muted);
+	}
+	.last-error {
+		margin-top: var(--sp-3);
 		padding: var(--sp-2) var(--sp-3);
 		background: var(--state-down-bg);
-		border: 1px solid rgba(239, 68, 68, 0.2);
-		border-radius: var(--r-sm);
+		border: 1px solid color-mix(in srgb, var(--state-down) 25%, transparent);
+		border-radius: var(--r-md);
 		color: var(--state-down);
 		word-break: break-all;
 	}
 
-	.chart-placeholder {
-		width: 100%;
-		height: 120px;
-		background: var(--bg-active);
-		border-radius: 2px;
-		opacity: 0.4;
+	.t-body {
+		display: flex;
+		flex-direction: column;
+		gap: var(--sp-4);
+		transition: opacity 0.15s;
+	}
+	.t-body.loading {
+		opacity: 0.55;
 	}
 
-	.config-json {
-		background: var(--bg-hover);
-		border: 1px solid var(--border);
-		border-radius: var(--r-md);
+	.kpis {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+		gap: var(--sp-3);
+	}
+	.kpi {
+		display: flex;
+		flex-direction: column;
+		gap: var(--sp-2);
 		padding: var(--sp-3) var(--sp-4);
-		overflow-x: auto;
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+		border-radius: var(--r-lg);
+	}
+	.kpi-label {
+		font-size: var(--text-sm);
 		color: var(--text-subtle);
-		margin: 0;
+	}
+	.kpi-value {
+		font-size: var(--text-xl);
+		font-weight: 600;
+		letter-spacing: -0.01em;
+		font-variant-numeric: tabular-nums;
+		color: var(--text-strong);
 	}
 
-	.target-row {
-		cursor: pointer;
+	.hero-stats {
+		display: flex;
+		gap: var(--sp-5);
+	}
+	.hero-stats div {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-end;
+	}
+	.hero-stats span {
+		font-size: var(--text-xs);
+		color: var(--text-muted);
+	}
+	.hero-stats b {
+		font-size: var(--text-md);
+		font-weight: 600;
+		color: var(--text-strong);
+		font-variant-numeric: tabular-nums;
+	}
+	.chart-body {
+		padding: var(--sp-3) var(--sp-3) var(--sp-2);
 	}
 
-	.target-link {
-		color: var(--text);
-		font-weight: 500;
-		text-decoration: none;
+	.strip-axis {
+		display: flex;
+		justify-content: space-between;
+		margin-top: var(--sp-2);
+		font-size: var(--text-xs);
+		color: var(--text-muted);
 	}
 
-	.target-link:hover {
-		color: var(--accent);
+	.two-col {
+		display: grid;
+		grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+		gap: var(--sp-4);
+		align-items: start;
+	}
+	@media (max-width: 1100px) {
+		.two-col {
+			grid-template-columns: 1fr;
+		}
 	}
 
+	.nowrap {
+		white-space: nowrap;
+	}
+	.open {
+		color: var(--state-down);
+	}
+	.sev {
+		font-size: var(--text-xs);
+		font-weight: 600;
+		text-transform: capitalize;
+	}
 	.sev-critical {
 		color: var(--state-down);
 	}
@@ -501,12 +499,59 @@
 	.sev-info {
 		color: var(--accent);
 	}
-
-	.cert-crit {
-		color: var(--cert-crit);
-		font-weight: 600;
+	.msg {
+		max-width: 0;
+		width: 100%;
 	}
-	.cert-warn {
-		color: var(--cert-warn);
+	.msg span {
+		display: block;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		font-size: var(--text-sm);
+		color: var(--text-subtle);
+	}
+	.empty {
+		color: var(--text-muted);
+		font-size: var(--text-sm);
+	}
+	.info-table th {
+		width: 40%;
+	}
+	.config {
+		margin-top: var(--sp-3);
+	}
+	.config summary {
+		cursor: pointer;
+		font-size: var(--text-sm);
+		color: var(--text-subtle);
+	}
+	.config pre {
+		margin: var(--sp-2) 0 0;
+		padding: var(--sp-3);
+		background: var(--bg);
+		border: 1px solid var(--border);
+		border-radius: var(--r-md);
+		overflow-x: auto;
+		color: var(--text-subtle);
+	}
+	.target-row {
+		cursor: pointer;
+	}
+	.target-link {
+		color: var(--text);
+		font-weight: 500;
+	}
+	@media (max-width: 768px) {
+		.hero-stats {
+			gap: var(--sp-3);
+		}
+		.range-picker {
+			width: 100%;
+			justify-content: space-between;
+		}
+		.range-picker button {
+			flex: 1;
+		}
 	}
 </style>

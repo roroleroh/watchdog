@@ -117,7 +117,8 @@
 			down: 'Down',
 			degraded: 'Degraded',
 			unknown: 'Unknown',
-			paused: 'Paused'
+			paused: 'Paused',
+			closed: 'Closed (outside opening hours)'
 		};
 		return map[s] ?? s;
 	}
@@ -173,24 +174,28 @@
 <!-- State counts strip -->
 {#if data.summary}
 	<div class="state-counts">
-		{#each [{ key: 'up', label: 'Up' }, { key: 'down', label: 'Down' }, { key: 'degraded', label: 'Degraded' }, { key: 'unknown', label: 'Unknown' }, { key: 'paused', label: 'Paused' }] as item}
+		<div class="state-count-item">
+			<span class="state-count-num">{totalShown}</span>
+			<span class="state-count-label">Targets</span>
+		</div>
+		{#each [{ key: 'up', label: 'Up' }, { key: 'down', label: 'Down' }, { key: 'degraded', label: 'Degraded' }, { key: 'unknown', label: 'Unknown' }, { key: 'paused', label: 'Paused' }, { key: 'closed', label: 'Closed' }] as item}
 			{@const count = (data.summary.state_counts as Record<string, number>)[item.key] ?? 0}
-			<div class="state-count-item">
-				<span
-					class="state-count-num {item.key} {count > 0 ? 'nonzero' : ''}"
-					aria-label="{count} {item.label}">{count}</span
-				>
-				<span class="state-count-label">{item.label}</span>
-			</div>
+			{#if count > 0 || ['up', 'down', 'degraded'].includes(item.key)}
+				<div class="state-count-item">
+					<span
+						class="state-count-num {item.key} {count > 0 ? 'nonzero' : ''}"
+						aria-label="{count} {item.label}">{count}</span
+					>
+					<span class="state-count-label">{item.label}</span>
+				</div>
+			{/if}
 		{/each}
-		<div style="flex:1"></div>
-		<span class="text-xs text-muted">{totalShown} target{totalShown !== 1 ? 's' : ''}</span>
 	</div>
 {/if}
 
 <!-- Open incidents block -->
 {#if data.incidents?.length}
-	<div style="padding: 0 var(--sp-6) var(--sp-4);">
+	<div>
 		<div class="incidents-block">
 			<div class="incidents-block-header">
 				<svg
@@ -206,8 +211,13 @@
 					<line x1="12" y1="16" x2="12.01" y2="16" />
 				</svg>
 				{data.incidents.length} open incident{data.incidents.length !== 1 ? 's' : ''}
+				{#if data.hiddenIncidents}
+					<span class="hidden-note"
+						>+ {data.hiddenIncidents} from devices outside opening hours (hidden)</span
+					>
+				{/if}
 			</div>
-			<table class="data-table">
+			<table class="data-table inc-table">
 				<thead>
 					<tr>
 						<th>Sev</th>
@@ -331,7 +341,7 @@
 
 <!-- Main table -->
 <div class="table-wrap">
-	<table class="data-table" aria-label="Monitoring targets">
+	<table class="data-table main-table" aria-label="Monitoring targets">
 		<thead>
 			<tr>
 				<th style="width:28px"></th>
@@ -525,6 +535,40 @@
 <style>
 	.table-wrap {
 		overflow-x: auto;
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+		border-top: none;
+		border-radius: 0 0 var(--r-lg) var(--r-lg);
+	}
+
+	.hidden-note {
+		margin-left: auto;
+		font-weight: 400;
+		color: var(--text-muted);
+	}
+
+	@media (max-width: 768px) {
+		/* Phone: keep state, name, latency and 24h uptime. */
+		.main-table :global(th:nth-child(n + 3):not(:nth-child(6)):not(:nth-child(7))),
+		.main-table :global(td:nth-child(n + 3):not(:nth-child(6)):not(:nth-child(7))) {
+			display: none;
+		}
+		.name-cell {
+			min-width: 0;
+		}
+		.name-cell .mono {
+			display: none;
+		}
+		/* Incidents: severity, target, open-for, ack. */
+		.inc-table :global(th:nth-child(3)),
+		.inc-table :global(td:nth-child(3)),
+		.inc-table :global(th:nth-child(5)),
+		.inc-table :global(td:nth-child(5)) {
+			display: none;
+		}
+		.inc-table :global(a) {
+			word-break: break-all;
+		}
 	}
 
 	.target-row {
@@ -577,11 +621,9 @@
 		display: flex;
 		align-items: center;
 		gap: 6px;
-		font-size: var(--text-xs);
+		font-size: var(--text-sm);
 		font-weight: 600;
-		letter-spacing: 0.04em;
-		text-transform: uppercase;
-		color: var(--text-muted);
+		color: var(--text-subtle);
 		padding: 0;
 		font-family: var(--font-sans);
 	}
@@ -596,26 +638,24 @@
 		border-radius: 3px;
 		font-size: 11px;
 		font-weight: 600;
-		text-transform: uppercase;
-		letter-spacing: 0.04em;
+		text-transform: capitalize;
+		border-radius: 999px;
+		padding: 1px 8px;
 	}
 
 	.sev-critical {
 		background: var(--state-down-bg);
 		color: var(--state-down);
-		border: 1px solid rgba(239, 68, 68, 0.3);
 	}
 
 	.sev-warning {
 		background: var(--state-degraded-bg);
 		color: var(--state-degraded);
-		border: 1px solid rgba(245, 158, 11, 0.3);
 	}
 
 	.sev-info {
 		background: var(--accent-dim);
 		color: var(--accent);
-		border: 1px solid rgba(75, 142, 240, 0.3);
 	}
 
 	.cert-crit {

@@ -1,6 +1,6 @@
 // API types
 
-export type TargetState = 'up' | 'down' | 'degraded' | 'unknown' | 'paused';
+export type TargetState = 'up' | 'down' | 'degraded' | 'unknown' | 'paused' | 'closed';
 export type IncidentSeverity = 'critical' | 'warning' | 'info';
 export type IncidentKind = 'down' | 'metric' | 'custom';
 

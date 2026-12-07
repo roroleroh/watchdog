@@ -44,6 +44,26 @@ export const mockOwners: Owner[] = [
 		meta: {},
 		created_at: '2024-03-01T00:00:00Z',
 		updated_at: '2024-03-01T00:00:00Z'
+	},
+	{
+		id: 4,
+		slug: 'trattoria',
+		name: 'Trattoria Demo',
+		kind: 'customer',
+		// Open every day 11:00–23:00 except Mondays (drives the "closed" state).
+		meta: {
+			hours: {
+				tz: 'Europe/Brussels',
+				tue: '11:00-23:00',
+				wed: '11:00-23:00',
+				thu: '11:00-23:00',
+				fri: '11:00-23:30',
+				sat: '11:00-23:30',
+				sun: '11:00-22:00'
+			}
+		},
+		created_at: '2024-04-01T00:00:00Z',
+		updated_at: '2024-04-01T00:00:00Z'
 	}
 ];
 
@@ -632,8 +652,113 @@ export const mockTargets: Target[] = [
 		info: {},
 		created_at: ago(86400 * 90),
 		updated_at: ago(86400 * 5)
-	}
+	},
+	...mockTablets()
 ];
+
+function mockTablets(): Target[] {
+	const base = {
+		owner_id: 4,
+		interval_s: 0,
+		timeout_s: 0,
+		fail_threshold: 1,
+		recover_threshold: 1,
+		enabled: true,
+		created_at: ago(86400 * 10),
+		updated_at: ago(30)
+	};
+	const tablet = (
+		id: number,
+		slug: string,
+		name: string,
+		state: Target['state'],
+		seen: number,
+		metrics: Record<string, number>,
+		info: Record<string, unknown>
+	): Target => ({
+		...base,
+		id,
+		slug,
+		name,
+		type: 'heartbeat',
+		tags: ['tablet', 'apk'],
+		config: { expected_interval_s: 900, grace_s: 300 },
+		state,
+		state_since: ago(seen),
+		last_check_at: ago(seen),
+		last_result: { status: state, latency_ms: 0, metrics, info, checked_at: ago(seen) }
+	});
+	const printer = (
+		id: number,
+		parent: number,
+		slug: string,
+		state: Target['state'],
+		info: Record<string, unknown>
+	): Target => ({
+		...base,
+		id,
+		parent_id: parent,
+		slug,
+		name: slug,
+		type: 'heartbeat_component',
+		tags: ['tablet', 'apk'],
+		config: {},
+		state,
+		state_since: ago(600),
+		last_check_at: ago(60),
+		last_result: {
+			status: state,
+			latency_ms: 0,
+			metrics: { enabled: 1 },
+			info,
+			checked_at: ago(60)
+		}
+	});
+	return [
+		tablet(
+			900,
+			'tablet-centre',
+			'Tablet Centre',
+			'degraded',
+			40,
+			{
+				battery: 100,
+				charging: 1,
+				wifi_rssi: -38,
+				active_orders: 5,
+				unprinted_orders: 1,
+				orders_with_print_errors: 1,
+				print_queue: 1,
+				printers_failed: 1,
+				bluetooth_printers_reachable: 0,
+				bluetooth_bonded_printers: 1
+			},
+			{ app_version: '1.1.1', printer_state: 'offline', rustdesk_id: '123 456 789' }
+		),
+		printer(901, 900, 'tablet-centre-printer-35c3468a9aad', 'down', {
+			error: 'bt_connect_failed',
+			transport: 'bt'
+		}),
+		tablet(
+			902,
+			'tablet-gare',
+			'Tablet Gare',
+			'up',
+			120,
+			{
+				battery: 64,
+				charging: 0,
+				wifi_rssi: -71,
+				active_orders: 2,
+				unprinted_orders: 0,
+				print_queue: 0
+			},
+			{ app_version: '1.1.0', printer_state: 'ready' }
+		),
+		printer(903, 902, 'tablet-gare-printer-762afd2b9ad3', 'up', { transport: 'bt' }),
+		tablet(904, 'tablet-port', 'Tablet Port', 'down', 3 * 3600, { battery: 12, charging: 0 }, {})
+	];
+}
 
 // ---- Incidents -------------------------------------------------------------
 
