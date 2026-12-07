@@ -662,6 +662,18 @@ func (s *Server) handlePatchTarget(w http.ResponseWriter, r *http.Request) {
 	if v, ok := patch["tags"]; ok {
 		json.Unmarshal(v, &t.Tags)
 	}
+	if v, ok := patch["owner_id"]; ok {
+		var oid int64
+		if err := json.Unmarshal(v, &oid); err != nil {
+			s.writeError(w, http.StatusBadRequest, "bad_request", "owner_id must be an integer")
+			return
+		}
+		if o, err := s.store.GetOwner(r.Context(), oid); err != nil || o == nil {
+			s.writeError(w, http.StatusBadRequest, "bad_request", "owner not found")
+			return
+		}
+		t.OwnerID = oid
+	}
 	if v, ok := patch["interval_s"]; ok {
 		json.Unmarshal(v, &t.IntervalS)
 	}
