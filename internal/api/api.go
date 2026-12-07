@@ -686,8 +686,29 @@ func (s *Server) handlePatchTarget(w http.ResponseWriter, r *http.Request) {
 	if v, ok := patch["recover_threshold"]; ok {
 		json.Unmarshal(v, &t.RecoverThreshold)
 	}
+	wasEnabled := t.Enabled
 	if v, ok := patch["enabled"]; ok {
 		json.Unmarshal(v, &t.Enabled)
+	}
+	now := time.Now().UTC()
+	if wasEnabled && !t.Enabled {
+		// Pausing: the target is no longer checked, so its open incidents are closed and
+		// it shows as paused instead of keeping its last (possibly down) state.
+		t.State, t.StateSince = store.StatePaused, &now
+		open := true
+		incs, err := s.store.ListIncidents(r.Context(), store.IncidentFilter{Open: &open, TargetID: &t.ID, Limit: 1000})
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+		for _, inc := range incs {
+			if err := s.store.CloseIncident(r.Context(), inc.ID, now); err != nil {
+				s.writeError(w, http.StatusInternalServerError, "db_error", err.Error())
+				return
+			}
+		}
+	} else if !wasEnabled && t.Enabled && t.State == store.StatePaused {
+		t.State, t.StateSince = store.StateUnknown, &now
 	}
 	if v, ok := patch["config"]; ok {
 		t.Config = jsonMerge(t.Config, v)
