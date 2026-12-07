@@ -102,7 +102,13 @@ Rate limit: 1 request per 2 seconds per key.
 
 ## Kotlin (OkHttp + WorkManager) example
 
-Add to `build.gradle`:
+> **Interval:** Android's WorkManager runs periodic work **at most every 15 minutes**
+> (shorter intervals are silently raised to 15 min). With the worker below, create the
+> target with `"expected_interval_s": 900, "grace_s": 300`. If you need a 60 s heartbeat,
+> call the same request from a loop in a foreground service (or while the app is in the
+> foreground) instead of WorkManager.
+
+Add to `build.gradle.kts`:
 ```kotlin
 implementation("com.squareup.okhttp3:okhttp:4.12.0")
 implementation("androidx.work:work-runtime-ktx:2.9.1")
@@ -128,9 +134,9 @@ class HeartbeatWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, para
         private const val DEVICE_SLUG = "tablet-lyon-1"       // set per device
         private const val INGEST_TOKEN = BuildConfig.WATCHDOG_TOKEN  // from BuildConfig
 
-        /** Schedule a periodic heartbeat every 60 seconds. */
+        /** Schedule a periodic heartbeat (WorkManager minimum: 15 minutes). */
         fun schedule(context: Context) {
-            val request = PeriodicWorkRequestBuilder<HeartbeatWorker>(60, TimeUnit.SECONDS)
+            val request = PeriodicWorkRequestBuilder<HeartbeatWorker>(15, TimeUnit.MINUTES)
                 .setConstraints(
                     Constraints.Builder()
                         .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -215,9 +221,10 @@ HeartbeatWorker.schedule(applicationContext)
 WATCHDOG_TOKEN=your-ingest-key-here
 ```
 
-Then in `build.gradle`:
+Then in `build.gradle.kts` (inside `android { defaultConfig { ... } }`, with
+`buildFeatures { buildConfig = true }`):
 ```kotlin
-buildConfigField("String", "WATCHDOG_TOKEN", "\"${project.findProperty('WATCHDOG_TOKEN') ?: ''}\"")
+buildConfigField("String", "WATCHDOG_TOKEN", "\"${project.findProperty("WATCHDOG_TOKEN") ?: ""}\"")
 ```
 
 ## Missed heartbeat behaviour
