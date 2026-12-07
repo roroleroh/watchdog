@@ -97,6 +97,13 @@ curl "${CURL_OPTS[@]}" -L -H "Accept: application/octet-stream" \
 
 (cd "$TMPDIR" && grep "$ASSET_NAME" SHA256SUMS | sha256sum -c -) || {
     log "Checksum verification failed!"
+    mkdir -p "$DATA_DIR"
+    echo "$LATEST" >> "$BAD_VERSIONS_FILE"
+    sort -u "$BAD_VERSIONS_FILE" -o "$BAD_VERSIONS_FILE"
+    "$INSTALL_DIR/current/watchdog" notify \
+        --title "watchdog update FAILED" \
+        --message "Checksum mismatch for $LATEST; staying on ${CURRENT:-unknown}" \
+        --priority 4 || true
     exit 1
 }
 
@@ -160,10 +167,5 @@ if ! $HEALTHY; then
     exit 1
 fi
 
-# Step 5: Notify success (bug 14: use `watchdog notify` subcommand)
-"$INSTALL_DIR/current/watchdog" notify \
-    --title "watchdog updated to $LATEST" \
-    --message "Auto-update from ${CURRENT:-unknown} to $LATEST succeeded" \
-    --priority 2 || true
-
+# Successful updates are only logged; the phone is notified only on failure/rollback.
 log "Update to $LATEST complete."
