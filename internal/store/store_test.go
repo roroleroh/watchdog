@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -626,5 +627,89 @@ func TestGetTargetStats(t *testing.T) {
 	}
 	if last == nil || *last > 200 {
 		t.Errorf("latest hourly latency = %v, want <= 200 (down sample excluded)", last)
+	}
+}
+
+// A slow read must not hold up other reads or writes: heartbeats used to time out while the
+// rollup job was scanning, which raised false "has not reported" alerts.
+func TestSlowReadDoesNotBlock(t *testing.T) {
+	db := newTestDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	rows, err := db.DB().QueryContext(ctx, `SELECT id FROM owners`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() { // keep the read open
+		t.Fatal("expected a row")
+	}
+
+	if _, err := db.GetAPIKeyByHash(ctx, "x"); err != nil {
+		t.Fatalf("read blocked: %v", err)
+	}
+	if err := db.CreateOwner(ctx, &Owner{Slug: "o", Name: "o", Kind: "customer"}); err != nil {
+		t.Fatalf("write blocked: %v", err)
+	}
+	if o, err := db.GetOwnerBySlug(ctx, "o"); err != nil || o == nil {
+		t.Fatalf("write not visible to readers: %v %v", o, err)
+	}
+}
+
+// Periodic jobs and the dashboard overview must never scan a whole history table.
+func TestHistoryQueriesUseIndex(t *testing.T) {
+	db := newTestDB(t)
+	for _, q := range []string{
+		`SELECT * FROM ` + perTarget("samples", "ts >= 1"),
+		`SELECT * FROM ` + perTarget("metrics", "ts >= 1"),
+		`SELECT * FROM ` + perTarget("rollups_5m", "bucket_ts >= 1"),
+		`SELECT * FROM ` + perTarget("rollups_1h", "name_id=1 AND bucket_ts >= 1"),
+		deleteOld("samples", "ts"),
+		deleteOld("metrics", "ts"),
+		deleteOld("rollups_5m", "bucket_ts"),
+		deleteOld("rollups_1h", "bucket_ts"),
+	} {
+		rows, err := db.DB().Query(`EXPLAIN QUERY PLAN ` + strings.ReplaceAll(q, "?", "1"))
+		if err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		for rows.Next() {
+			var id, parent, x int
+			var detail string
+			if err := rows.Scan(&id, &parent, &x, &detail); err != nil {
+				t.Fatal(err)
+			}
+			for _, table := range []string{"samples", "metrics", "rollups_5m", "rollups_1h"} {
+				if strings.HasPrefix(detail, "SCAN "+table) {
+					t.Errorf("full scan: %s\n  %s", q, detail)
+				}
+			}
+		}
+		rows.Close()
+	}
+}
+
+func TestRetentionKeepsRecent(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	tgt := &Target{Slug: "a", Name: "a", OwnerID: 1, Type: "http", Enabled: true, State: StateUnknown}
+	if err := db.CreateTarget(ctx, tgt); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for _, ts := range []time.Time{now.Add(-48 * time.Hour), now} {
+		if err := db.InsertSampleAndMetrics(ctx, &Sample{TargetID: tgt.ID, Ts: ts, Status: StatusUp}, map[string]float64{"m": 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.RunRetention(ctx, 24*time.Hour, 24*time.Hour, 24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"samples", "metrics"} {
+		var n int
+		if err := db.DB().QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&n); err != nil || n != 1 {
+			t.Errorf("%s: %d rows left (err %v), want 1", table, n, err)
+		}
 	}
 }

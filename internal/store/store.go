@@ -22,9 +22,15 @@ import (
 //go:embed migrations/*.sql
 var migrationFS embed.FS
 
-// DB wraps a SQLite connection with a single-writer goroutine and helpers.
+// maxReadConns bounds how many queries can run at once.
+const maxReadConns = 4
+
+// DB wraps a SQLite database with a single-writer goroutine and helpers.
+// Reads and writes use separate connections (WAL lets them run side by side), so a slow
+// query or a background job never holds up heartbeats or the API.
 type DB struct {
-	db      *sql.DB
+	db      *sql.DB // read-only pool
+	wdb     *sql.DB // the single write connection
 	writeCh chan writeOp
 	wg      sync.WaitGroup
 	closeMu sync.RWMutex
@@ -42,29 +48,38 @@ type writeOp struct {
 
 // Open opens (or creates) the database, runs migrations, and starts the writer.
 func Open(ctx context.Context, path string, log *slog.Logger) (*DB, error) {
-	// Use a connection string with WAL and busy_timeout
 	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=auto_vacuum(INCREMENTAL)"
-	db, err := sql.Open("sqlite", dsn)
+	wdb, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
-	// Keep a single connection for the write path; reads can share the pool
-	db.SetMaxOpenConns(1)
-	db.SetConnMaxLifetime(0)
+	wdb.SetMaxOpenConns(1)
+	wdb.SetConnMaxLifetime(0)
 
-	if err := db.PingContext(ctx); err != nil {
-		db.Close()
+	if err := wdb.PingContext(ctx); err != nil {
+		wdb.Close()
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
 
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=query_only(ON)")
+	if err != nil {
+		wdb.Close()
+		return nil, fmt.Errorf("open sqlite read pool: %w", err)
+	}
+	db.SetMaxOpenConns(maxReadConns)
+	db.SetMaxIdleConns(maxReadConns)
+	db.SetConnMaxLifetime(0)
+
 	s := &DB{
 		db:      db,
+		wdb:     wdb,
 		writeCh: make(chan writeOp, 512),
 		log:     log,
 	}
 
 	if err := s.migrate(ctx); err != nil {
 		db.Close()
+		wdb.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
 
@@ -85,7 +100,7 @@ func (s *DB) Close() error {
 	close(s.writeCh)
 	s.closeMu.Unlock()
 	s.wg.Wait()
-	return s.db.Close()
+	return errors.Join(s.db.Close(), s.wdb.Close())
 }
 
 // DB returns the underlying sql.DB (for read queries).
@@ -129,7 +144,7 @@ func (s *DB) writer(ctx context.Context) {
 }
 
 func (s *DB) execTx(ctx context.Context, fn func(*sql.Tx) error) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.wdb.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
 	}
@@ -158,7 +173,7 @@ func (s *DB) migrate(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if _, err := s.db.ExecContext(ctx, string(data)); err != nil {
+		if _, err := s.wdb.ExecContext(ctx, string(data)); err != nil {
 			return fmt.Errorf("migration %s: %w", e.Name(), err)
 		}
 		s.log.Debug("migration applied", "file", e.Name())
@@ -1067,6 +1082,13 @@ func (s *DB) GetDailyUptime(ctx context.Context, targetID int64, days int) ([]*D
 	return out, nil
 }
 
+// perTarget is a FROM clause reading table one target at a time. The big tables are indexed by
+// (target_id, time) only, so filtering on time alone scans the whole table; this seeks straight
+// to the matching range of each target instead.
+func perTarget(table, cond string) string {
+	return `(SELECT id AS tid FROM targets) t CROSS JOIN ` + table + ` ON target_id=t.tid AND ` + cond
+}
+
 // TargetStats is the per-target summary shown in overview tables.
 type TargetStats struct {
 	Uptime24h *float64 `json:"uptime_24h"`
@@ -1104,7 +1126,7 @@ func (s *DB) GetTargetStats(ctx context.Context) (map[int64]*TargetStats, error)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT target_id, ts/3600, SUM(`+upStatusSQL+`), COUNT(*),
 		       AVG(CASE WHEN status<>0 THEN latency_ms END)
-		FROM samples WHERE ts >= ? GROUP BY target_id, ts/3600`, now.Add(-24*time.Hour).Unix())
+		FROM `+perTarget("samples", "ts >= ?")+` GROUP BY target_id, ts/3600`, now.Add(-24*time.Hour).Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -1130,7 +1152,8 @@ func (s *DB) GetTargetStats(ctx context.Context) (map[int64]*TargetStats, error)
 		get(id).Uptime24h = pctPtr(c.up, c.total)
 	}
 
-	// Last 30d: whichever of raw samples / hourly rollups saw more checks.
+	// Last 30d: hourly rollups, which are at most a few minutes behind. Raw samples are only
+	// read for targets that have no rollup yet; scanning them all is far too slow.
 	month := make(map[int64]cnt)
 	from30 := now.Add(-30 * 24 * time.Hour).Unix()
 	collect := func(q string, args ...interface{}) error {
@@ -1145,25 +1168,26 @@ func (s *DB) GetTargetStats(ctx context.Context) (map[int64]*TargetStats, error)
 			if err := rows.Scan(&id, &c.up, &c.total); err != nil {
 				return err
 			}
-			if c.total > month[id].total {
-				month[id] = c
-			}
+			month[id] = c
 		}
 		return rows.Err()
-	}
-	if err := collect(`SELECT target_id, SUM(`+upStatusSQL+`), COUNT(*) FROM samples
-	                   WHERE ts >= ? GROUP BY target_id`, from30); err != nil {
-		return nil, err
 	}
 	upID, err := s.lookupMetricName(ctx, uptimeMetric)
 	if err != nil {
 		return nil, err
 	}
-	if upID != 0 {
-		if err := collect(`SELECT target_id, SUM(up_count), SUM(total_count) FROM rollups_1h
-		                   WHERE name_id=? AND bucket_ts >= ? GROUP BY target_id`, upID, from30/3600*3600); err != nil {
-			return nil, err
-		}
+	fromHour := from30 / 3600 * 3600
+	if err := collect(`SELECT target_id, SUM(up_count), SUM(total_count)
+	                   FROM `+perTarget("rollups_1h", "name_id=? AND bucket_ts >= ?")+`
+	                   GROUP BY target_id`, upID, fromHour); err != nil {
+		return nil, err
+	}
+	if err := collect(`SELECT target_id, SUM(`+upStatusSQL+`), COUNT(*)
+	                   FROM `+perTarget("samples", "ts >= ?")+`
+	                   WHERE NOT EXISTS (SELECT 1 FROM rollups_1h r
+	                                     WHERE r.target_id=t.tid AND r.name_id=? AND r.bucket_ts >= ?)
+	                   GROUP BY target_id`, from30, upID, fromHour); err != nil {
+		return nil, err
 	}
 	for id, c := range month {
 		get(id).Uptime30d = pctPtr(c.up, c.total)
@@ -1782,6 +1806,10 @@ func (s *DB) ListEventsSince(ctx context.Context, since time.Time, limit int) ([
 
 // ---- Retention & Rollup ----
 
+func deleteOld(table, tsCol string) string {
+	return `DELETE FROM ` + table + ` WHERE id IN (SELECT id FROM ` + perTarget(table, tsCol+` < ?`) + `)`
+}
+
 // RunRetention deletes old data beyond configured retention periods.
 func (s *DB) RunRetention(ctx context.Context, rawDur, rollup5mDur, rollup1hDur time.Duration) error {
 	now := time.Now().Unix()
@@ -1790,16 +1818,16 @@ func (s *DB) RunRetention(ctx context.Context, rawDur, rollup5mDur, rollup1hDur 
 	r1hCutoff := now - int64(rollup1hDur.Seconds())
 
 	return s.Write(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM samples WHERE ts < ?`, rawCutoff); err != nil {
+		if _, err := tx.ExecContext(ctx, deleteOld("samples", "ts"), rawCutoff); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM metrics WHERE ts < ?`, rawCutoff); err != nil {
+		if _, err := tx.ExecContext(ctx, deleteOld("metrics", "ts"), rawCutoff); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM rollups_5m WHERE bucket_ts < ?`, r5mCutoff); err != nil {
+		if _, err := tx.ExecContext(ctx, deleteOld("rollups_5m", "bucket_ts"), r5mCutoff); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM rollups_1h WHERE bucket_ts < ?`, r1hCutoff); err != nil {
+		if _, err := tx.ExecContext(ctx, deleteOld("rollups_1h", "bucket_ts"), r1hCutoff); err != nil {
 			return err
 		}
 		// Keep closed incidents for 1 year
@@ -1849,7 +1877,8 @@ func (s *DB) ensureMetricName(ctx context.Context, name string) (int64, error) {
 // rolled up. Rollups recompute whole buckets and overwrite, so re-running is idempotent.
 func (s *DB) rollupResume(ctx context.Context, table string) (int64, error) {
 	var maxTs sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT MAX(bucket_ts) FROM `+table).Scan(&maxTs)
+	err := s.db.QueryRowContext(ctx,
+		`SELECT MAX((SELECT MAX(bucket_ts) FROM `+table+` WHERE target_id=t.id)) FROM targets t`).Scan(&maxTs)
 	return maxTs.Int64, err
 }
 
@@ -1921,7 +1950,7 @@ func (s *DB) RunRollup5m(ctx context.Context) error {
 	aggs := make(map[rollupKey]*rollupAgg)
 
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT target_id, name_id, ts, value FROM metrics WHERE ts >= ?`, from)
+		`SELECT target_id, name_id, ts, value FROM `+perTarget("metrics", "ts >= ?"), from)
 	if err != nil {
 		return err
 	}
@@ -1946,8 +1975,8 @@ func (s *DB) RunRollup5m(ctx context.Context) error {
 	}
 
 	rows, err = s.db.QueryContext(ctx,
-		`SELECT target_id, ts/300*300, SUM(`+upStatusSQL+`), COUNT(*) FROM samples
-		 WHERE ts >= ? GROUP BY target_id, ts/300`, from)
+		`SELECT target_id, ts/300*300, SUM(`+upStatusSQL+`), COUNT(*)
+		 FROM `+perTarget("samples", "ts >= ?")+` GROUP BY target_id, ts/300`, from)
 	if err != nil {
 		return err
 	}
@@ -1979,7 +2008,7 @@ func (s *DB) RunRollup1h(ctx context.Context) error {
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT target_id, name_id, bucket_ts, min, max, avg, count, up_count, total_count
-		FROM rollups_5m WHERE bucket_ts >= ?`, from)
+		FROM `+perTarget("rollups_5m", "bucket_ts >= ?"), from)
 	if err != nil {
 		return err
 	}

@@ -139,3 +139,11 @@ a window where the binary is partially written.
 `update.sh` records the version tag in `/var/lib/watchdog/bad_versions` when a
 health check fails after upgrade. Future invocations skip that version
 immediately, preventing a retry loop against a known-broken release.
+
+## 21. Separate read and write connections
+
+Reads use a small read-only pool; writes keep a single connection. With one shared connection,
+the 5-minute rollup blocked every request while it scanned, so heartbeats timed out and raised
+false "has not reported" alerts. Queries over history tables go through `perTarget()`, which uses
+the existing `(target_id, time)` indexes. No index was added: building one at startup could take
+longer than the 30s health check in `update.sh` and trigger a rollback.
